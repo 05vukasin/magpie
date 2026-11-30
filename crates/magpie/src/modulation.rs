@@ -98,7 +98,7 @@
 //!
 //! # Cost
 //!
-//! Memory is fixed at construction (about 55 KB with the defaults, mostly the two spectrum
+//! Memory is fixed at construction (about 56 KB with the defaults, mostly the two spectrum
 //! tables); [`ModulationAnalyzer::push`] never allocates. Per hop: 160 samples through six
 //! biquads, a 128-point FFT, a 27 by 150 DFT grid and three autocorrelation lags, plus every
 //! fifth hop a 27 by 80 grid.
@@ -527,8 +527,35 @@ impl ModGrid {
     /// The frequency of the strongest interior local maximum of the spectrum of `d` (mean
     /// removed, [`ModGrid::len`] values), refined by parabolic interpolation.
     fn peak_hz(&mut self, d: &[f32]) -> Option<f32> {
-        let rows = self.cos.chunks(self.len).zip(self.sin.chunks(self.len));
-        for (out, (cos_row, sin_row)) in self.power.iter_mut().zip(rows) {
+        // Three grid points at a time: six independent sums in flight instead of two, each
+        // still accumulated in index order (the same values as one point at a time).
+        let len = self.len;
+        let cos = self.cos.chunks_exact(3 * len);
+        let sin = self.sin.chunks_exact(3 * len);
+        let (outs, _) = self.power.as_chunks_mut::<3>();
+        let done = 3 * outs.len();
+        for ((out, cos3), sin3) in outs.iter_mut().zip(cos).zip(sin) {
+            let (c0, c12) = cos3.split_at(len);
+            let (c1, c2) = c12.split_at(len);
+            let (s0, s12) = sin3.split_at(len);
+            let (s1, s2) = s12.split_at(len);
+            let mut re = [0f64; 3];
+            let mut im = [0f64; 3];
+            for (j, &value) in d.iter().enumerate().take(len) {
+                let v = f64::from(value);
+                re[0] += v * f64::from(c0[j]);
+                im[0] += v * f64::from(s0[j]);
+                re[1] += v * f64::from(c1[j]);
+                im[1] += v * f64::from(s1[j]);
+                re[2] += v * f64::from(c2[j]);
+                im[2] += v * f64::from(s2[j]);
+            }
+            for (o, (r, i)) in out.iter_mut().zip(re.iter().zip(&im)) {
+                *o = (r * r + i * i) as f32;
+            }
+        }
+        let rows = self.cos.chunks(len).zip(self.sin.chunks(len)).skip(done);
+        for (out, (cos_row, sin_row)) in self.power[done..].iter_mut().zip(rows) {
             let mut re = 0f64;
             let mut im = 0f64;
             for ((&value, &cosine), &sine) in d.iter().zip(cos_row).zip(sin_row) {
