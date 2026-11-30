@@ -440,7 +440,7 @@ fn crying(k: u64, j: u64) -> (FrameFeatures, ModFeatures) {
 fn speaking(k: u64, j: u64) -> (FrameFeatures, ModFeatures) {
     let f = if j % 200 >= 170 {
         pause(k)
-    } else if j % 10 == 0 {
+    } else if j.is_multiple_of(10) {
         consonant(k)
     } else {
         normal(k)
