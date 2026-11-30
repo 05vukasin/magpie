@@ -9,6 +9,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod score;
+
+pub use score::{call_score, Band, CallScore, Config, Reading, ScoreBuilder, Step, VocalEvents};
+
 /// The library version, from Cargo.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
