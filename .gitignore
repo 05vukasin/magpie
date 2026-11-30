@@ -1,0 +1,9 @@
+target/
+*.onnx
+data/
+audio/
+*.wav
+*.mp3
+NOTES-*.md
+.venv/
+__pycache__/

@@ -1,0 +1,21 @@
+//! magpie: deterministic vocal affect from speech.
+//!
+//! Stress, arousal, vocal events (crying, laughing, shouting, screaming) and call severity are
+//! read from how a voice changes relative to the same speaker's own baseline in this call:
+//! signal processing, trackers and readable fuzzy rules, with as little neural network as
+//! possible. Every output says which rules fired.
+//!
+//! This is the skeleton; modules arrive one pull request at a time (see the README).
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+/// The library version, from Cargo.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_is_set() {
+        assert!(!super::VERSION.is_empty());
+    }
+}

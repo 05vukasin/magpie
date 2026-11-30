@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["magpie", "magpie-cli"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/05vukasin/magpie"
+rust-version = "1.75"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

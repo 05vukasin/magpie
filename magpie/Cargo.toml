@@ -1,0 +1,15 @@
+[package]
+name = "magpie-affect"
+description = "Deterministic vocal affect: stress, emotion cues, vocal events and call severity from speech, with as little neural network as possible"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "../README.md"
+publish = false
+
+[lib]
+name = "magpie"
+
+[dependencies]
