@@ -71,6 +71,11 @@ by a full engine run.
 - *event false alarms*: onsets of cry, shout and scream (rising to 0.5) inside neutral turns,
   per minute of neutral speech.
 
+Every table also has a *lag-aware* row ("settle 1.0s"): the same metrics with each turn read
+from 1 s after its start (`--settle`), so the stress tracker (time constant about 1 s) is not
+charged for the previous clip; see [evaluation](evaluation.md#lag-aware-turn-stress). The
+descent still maximises the plain objective.
+
 **Search.** Each input's membership terms are scaled as a whole, one factor for the positive
 and one for the negative breakpoints (so every term keeps its shape and order), and the stress
 rules' weights take values from 0.2 to 1. The vocal-event rules (crying, screaming, shouting
@@ -129,6 +134,16 @@ Full engine runs, before (the first-guess constants) and after (the values above
 | Emo-DB held-out, after | 0.439 | 49.3 | 62.2 | 12.9 | 0.735 | 2 / 65 | 6 / 12 | 0.00 |
 | CREMA-D FIT (64 actors), before | 0.409 | 50.7 | 60.8 | 10.1 | 0.766 | 0 / 192 | 134 / 254 | 1.05 |
 | CREMA-D FIT, after | 0.413 | 50.4 | 60.7 | 10.3 | 0.772 | 0 / 192 | 127 / 254 | 1.05 |
+
+Plain and lag-aware rows of the same engine (the constants above), rerun later on the
+held-out sets:
+
+| Set | Metric | Ordinal | Calm | Strong | Separation | AUC | Strong read calm | Neutral at 50+ |
+|-----|--------|---------|------|--------|------------|-----|------------------|----------------|
+| CREMA-D held-out | plain | 0.365 | 52.0 | 60.4 | 8.3 | 0.726 | 2 / 81 | 60 / 105 |
+| CREMA-D held-out | lag-aware (1 s) | 0.447 | 49.6 | 63.9 | 14.3 | 0.802 | 1 / 81 | 48 / 105 |
+| Emo-DB held-out | plain | 0.440 | 49.1 | 62.2 | 13.1 | 0.734 | 2 / 65 | 6 / 12 |
+| Emo-DB held-out | lag-aware (1 s) | 0.650 | 43.9 | 64.7 | 20.8 | 0.847 | 2 / 65 | 4 / 12 |
 
 On the staged calls (evaluation only, not in the repository) the harness totals stay level:
 calm 34.5 to 34.1, strong 53.0 to 52.7, separation 18.5 to 18.6, call-score mean absolute

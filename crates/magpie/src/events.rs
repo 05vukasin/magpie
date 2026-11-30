@@ -83,8 +83,10 @@
 //!   1.5 Hz) with [`ModFeatures::breath_strength`] decent, AND at least
 //!   [`EventConfig::cry_min_bursts`] bursts of about 300 ms or more in the last 4 s;
 //! - **pitch**: f0 raised over the baseline (a 500 ms running mean over voiced frames; +3 st,
-//!   a ratio of about 1.2, gives 0.5), OR, weighted 0.7, unstable (large frame-to-frame f0
-//!   jumps);
+//!   a ratio of about 1.2, gives 0.5). Frame-to-frame f0 instability (a jitter-like cue) is
+//!   not used: jitter and shimmer do not survive phone codecs (research/telephone-robustness.md),
+//!   jitter falls rather than rises under stress (Kappen et al. 2024), and the former
+//!   "unstable" branch changed no score on the clean or the phone evaluation sets;
 //! - **aperiodic**: lower periodicity while voiced (low voicing probability or CPPS collapsed
 //!   relative to the baseline), as a 300 ms running mean over voiced frames;
 //! - **inhale**: the share of noisy, unvoiced, quieter frames over about 2 s (inhalations
@@ -137,7 +139,7 @@ const CRY_WINDOW_U32: u32 = 300;
 const BREATHY_WINDOW: usize = 30;
 /// [`BREATHY_WINDOW`] as a `u32`.
 const BREATHY_WINDOW_U32: u32 = 30;
-/// Time constant of the f0 rise and f0 instability trackers, ms.
+/// Time constant of the f0 rise tracker, ms.
 const F0_TRACK_MS: f32 = 500.0;
 /// Time constant of the periodicity tracker, ms.
 const APERIODIC_TRACK_MS: f32 = 300.0;
@@ -309,10 +311,6 @@ pub struct EventConfig {
     pub cry_f0_lo_st: f32,
     /// Cry: f0 rise where the pitch membership reaches 1.
     pub cry_f0_hi_st: f32,
-    /// Cry: mean frame-to-frame f0 jump (st) where the instability membership leaves 0.
-    pub cry_jitter_lo_st: f32,
-    /// Cry: mean frame-to-frame f0 jump where the instability membership reaches 1.
-    pub cry_jitter_hi_st: f32,
     /// Cry: frame scores above this count towards starting an event.
     pub cry_enter: f32,
     /// Cry: frame scores below this count towards ending an event.
@@ -383,8 +381,6 @@ impl EventConfig {
         cry_burst_hi_ms: 300.0,
         cry_f0_lo_st: 1.5,
         cry_f0_hi_st: 4.5,
-        cry_jitter_lo_st: 1.0,
-        cry_jitter_hi_st: 2.5,
         cry_enter: 0.6,
         cry_exit: 0.4,
         cry_enter_ms: 2000.0,
@@ -729,10 +725,6 @@ pub struct EventDetector {
     rough_mean: RunningMean,
     /// f0 rise over the baseline median, running mean over voiced frames.
     f0_rise: RunningMean,
-    /// Absolute frame-to-frame f0 change (st), running mean over consecutive voiced frames.
-    f0_jump: RunningMean,
-    /// f0 of the previous frame, when it was voiced.
-    f0_prev: Option<f32>,
     f0_k: f32,
     /// Lower-periodicity membership, running mean over voiced frames.
     aperiodic: RunningMean,
@@ -780,8 +772,6 @@ impl EventDetector {
             flat_mean: RunningMean::default(),
             rough_mean: RunningMean::default(),
             f0_rise: RunningMean::default(),
-            f0_jump: RunningMean::default(),
-            f0_prev: None,
             f0_k: coef(F0_TRACK_MS),
             aperiodic: RunningMean::default(),
             aperiodic_k: coef(APERIODIC_TRACK_MS),
@@ -1051,16 +1041,13 @@ impl EventDetector {
         cpps_z: Option<f32>,
     ) {
         let cfg = self.cfg;
-        let f0 = if f.voiced { f.f0_st } else { None };
-        if let Some(st) = f0 {
-            if let Some(d) = base.f0_st.diff(st) {
-                self.f0_rise.push(d, self.f0_k);
-            }
-            if let Some(prev) = self.f0_prev {
-                self.f0_jump.push((st - prev).abs(), self.f0_k);
-            }
+        if let Some(d) = f
+            .f0_st
+            .filter(|_| f.voiced)
+            .and_then(|st| base.f0_st.diff(st))
+        {
+            self.f0_rise.push(d, self.f0_k);
         }
-        self.f0_prev = f0;
 
         if f.voiced {
             let low_voicing = ramp_down(f.voicing_p, 0.65, 0.85);
@@ -1175,14 +1162,6 @@ impl EventDetector {
 
             if self.f0_rise.count > 0 {
                 pitch = ramp_up(self.f0_rise.mean, cfg.cry_f0_lo_st, cfg.cry_f0_hi_st);
-            }
-            if self.f0_jump.count > 0 {
-                let unstable = ramp_up(
-                    self.f0_jump.mean,
-                    cfg.cry_jitter_lo_st,
-                    cfg.cry_jitter_hi_st,
-                );
-                pitch = pitch.max(0.7 * unstable);
             }
             if self.aperiodic.count > 0 {
                 aperiodic = self.aperiodic.mean.clamp(0.0, 1.0);

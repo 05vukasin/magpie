@@ -5,6 +5,10 @@
 //!
 //! - **stress per turn**: the mean stress of the turn's speaker over the frames that end
 //!   inside `(start, end + 0.2]` (the small tail lets the trackers catch up with the turn);
+//! - **lag-aware stress per turn**, reported next to it: the same mean over
+//!   `(start + settle, end + 0.2]` (settle 1.0 s by default, `--settle`), so the stress tracker,
+//!   whose time constant is about a second, is not charged for the previous turn's value; a
+//!   turn too short to have a reading in that window keeps its plain turn stress;
 //! - **calm turns** (acted calm, neutral, happy or joy) and **strong turns** (fearful, angry
 //!   or sad and their variants, acted strong or at peak; anger, fear and sadness also at
 //!   normal intensity): mean and range of the turn stress, the separation (strong minus calm)
@@ -39,6 +43,9 @@ pub const HOP_S: f64 = 0.1;
 
 /// Frames that end up to this many seconds after a turn still count for that turn.
 pub const TURN_TAIL_S: f64 = 0.2;
+
+/// Default settle time of the lag-aware turn stress, seconds.
+pub const DEFAULT_SETTLE_S: f64 = 1.0;
 
 /// A strong turn whose mean stress is below this was read as calm.
 pub const READ_CALM_BELOW: f64 = 30.0;
@@ -182,6 +189,26 @@ pub fn turn_mean_stress(points: &[StressPoint], start: f64, end: f64, speaker: u
     mean(&vals)
 }
 
+/// Lag-aware turn stress: mean stress of `speaker` over the frames that end inside
+/// `(start + settle, end + TURN_TAIL_S]`. When that window holds no reading (a turn shorter
+/// than about `settle`), the plain [`turn_mean_stress`] is used, so both metrics count the
+/// same turns. A `settle` of 0 (or less, or not finite) gives [`turn_mean_stress`].
+pub fn turn_settled_stress(
+    points: &[StressPoint],
+    start: f64,
+    end: f64,
+    speaker: u32,
+    settle: f64,
+) -> Option<f64> {
+    let settle = if settle.is_finite() {
+        settle.max(0.0)
+    } else {
+        0.0
+    };
+    turn_mean_stress(points, start + settle, end, speaker)
+        .or_else(|| turn_mean_stress(points, start, end, speaker))
+}
+
 /// Plain mean; `None` for no values.
 pub fn mean(vals: &[f64]) -> Option<f64> {
     if vals.is_empty() {
@@ -239,6 +266,8 @@ pub struct TurnResult {
     pub expected_stress: Option<f32>,
     /// Measured mean stress, when the engine gave any.
     pub stress: Option<f64>,
+    /// Lag-aware mean stress (from the settle time after the start), when the engine gave any.
+    pub stress_settled: Option<f64>,
 }
 
 /// Stress separation between calm and strong turns.
@@ -256,13 +285,22 @@ pub struct Affect {
     pub strong_unread: usize,
 }
 
-/// The calm/strong statistics of a set of turns.
+/// The calm/strong statistics of a set of turns (their plain turn stress).
 pub fn affect(turns: &[TurnResult]) -> Affect {
+    affect_by(turns, |t| t.stress)
+}
+
+/// The calm/strong statistics of a set of turns on their lag-aware turn stress.
+pub fn affect_settled(turns: &[TurnResult]) -> Affect {
+    affect_by(turns, |t| t.stress_settled)
+}
+
+fn affect_by(turns: &[TurnResult], value: impl Fn(&TurnResult) -> Option<f64>) -> Affect {
     let pick = |class: TurnClass| -> Vec<f64> {
         turns
             .iter()
             .filter(|t| t.class == class)
-            .filter_map(|t| t.stress)
+            .filter_map(&value)
             .collect()
     };
     let calm = Stats::of(&pick(TurnClass::Calm));
@@ -279,7 +317,7 @@ pub fn affect(turns: &[TurnResult]) -> Affect {
         strong_read_calm: strong_vals.iter().filter(|&&v| v < READ_CALM_BELOW).count(),
         strong_unread: turns
             .iter()
-            .filter(|t| t.class == TurnClass::Strong && t.stress.is_none())
+            .filter(|t| t.class == TurnClass::Strong && value(t).is_none())
             .count(),
     }
 }
@@ -424,6 +462,10 @@ pub struct CallReport {
     pub turns: Vec<TurnResult>,
     /// Calm/strong statistics.
     pub affect: Affect,
+    /// Calm/strong statistics on the lag-aware turn stress.
+    pub affect_settled: Affect,
+    /// Settle time of the lag-aware turn stress, seconds.
+    pub settle_s: f64,
     /// The engine's call score.
     pub measured: ScoreOut,
     /// The call score expected from the labels.
@@ -441,8 +483,14 @@ pub struct CallReport {
 }
 
 /// Runs the engine on one call with the labelled turns as speakers and compares it with the
-/// labels.
-pub fn evaluate_call(name: &str, label: &Label, audio: &Audio, audio_path: &Path) -> CallReport {
+/// labels; the lag-aware turn stress starts `settle_s` seconds after each turn's start.
+pub fn evaluate_call(
+    name: &str,
+    label: &Label,
+    audio: &Audio,
+    audio_path: &Path,
+    settle_s: f64,
+) -> CallReport {
     let ids = label_speaker_ids(label);
     let segments: Vec<Segment> = label
         .turns
@@ -485,6 +533,7 @@ pub fn evaluate_call(name: &str, label: &Label, audio: &Audio, audio_path: &Path
             class: classify(t.emotion.as_deref(), t.intensity.as_deref()),
             expected_stress: t.expected_stress,
             stress: turn_mean_stress(&points, t.start, t.end, id),
+            stress_settled: turn_settled_stress(&points, t.start, t.end, id, settle_s),
         })
         .collect();
     let expected = expected_call_score(label);
@@ -497,6 +546,8 @@ pub fn evaluate_call(name: &str, label: &Label, audio: &Audio, audio_path: &Path
         name: name.to_owned(),
         audio: audio_path.to_path_buf(),
         affect: affect(&turns),
+        affect_settled: affect_settled(&turns),
+        settle_s,
         turns,
         band_hit: expected.as_ref().map(|e| e.band == measured.band),
         expected: expected.as_ref().map(ScoreOut::from),
@@ -522,6 +573,10 @@ pub struct Totals {
     pub turns: usize,
     /// Calm/strong statistics over all turns of all calls.
     pub affect: Affect,
+    /// The same on the lag-aware turn stress.
+    pub affect_settled: Affect,
+    /// Settle time of the lag-aware turn stress, seconds (that of the first call).
+    pub settle_s: f64,
     /// Mean absolute error of the call score, over calls with both scores.
     pub mean_abs_error: Option<f64>,
     /// Calls whose band matched the expected band.
@@ -551,6 +606,8 @@ pub fn totals(reports: &[CallReport], skipped: usize) -> Totals {
         skipped,
         turns: all_turns.len(),
         affect: affect(&all_turns),
+        affect_settled: affect_settled(&all_turns),
+        settle_s: reports.first().map_or(DEFAULT_SETTLE_S, |r| r.settle_s),
         mean_abs_error: mean(&errors),
         band_hits: reports.iter().filter(|r| r.band_hit == Some(true)).count(),
         band_total: reports.iter().filter(|r| r.band_hit.is_some()).count(),
@@ -805,6 +862,18 @@ pub fn total_rows(t: &Totals) -> String {
         opt(t.mean_abs_error),
         hits,
         events_cell(&t.events),
+    );
+    let s = &t.affect_settled;
+    let _ = write!(
+        out,
+        "\n{:<24} calm {} strong {} sep {} s<30 {}/{} (turns read from {:.1} s after their start)",
+        "TOTAL lag-aware",
+        stats_cell(&s.calm),
+        stats_cell(&s.strong),
+        opt(s.separation),
+        s.strong_read_calm,
+        s.strong.n,
+        t.settle_s
     );
     let _ = write!(
         out,

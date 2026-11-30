@@ -14,7 +14,7 @@ use magpie_cli::eval::{
     AudioMatch, Cost, HOP_S, Resolution, Stats, StressPoint, TurnClass, TurnResult, affect,
     classify, count_event_onsets, expected_call_score, find_audio, is_calm, is_strong, label_files,
     label_speaker_ids, labelled_events, matches_name, parse_label, resolve_audio, truth_steps,
-    turn_mean_stress,
+    turn_mean_stress, turn_settled_stress,
 };
 use magpie_cli::run::{SpeakerKey, assign_ids, parse_turns, sample_index, whole_call};
 
@@ -150,6 +150,25 @@ fn turn_stress_uses_the_turn_speaker_inside_the_window() {
     assert_eq!(turn_mean_stress(&points, 1.0, 2.0, 2), None);
 }
 
+#[test]
+fn settled_turn_stress_skips_the_first_settle_seconds() {
+    let points = [
+        point(1.2, 0, Some(90.0)), // tracker still on the previous turn: excluded
+        point(2.0, 0, Some(90.0)), // at start + settle: excluded
+        point(2.5, 0, Some(20.0)),
+        point(3.0, 0, Some(40.0)),
+        point(3.2, 0, Some(60.0)), // end + 0.2: included
+    ];
+    assert_eq!(turn_settled_stress(&points, 1.0, 3.0, 0, 1.0), Some(40.0));
+    // settle 0 (or a bad value) is the plain turn stress
+    let plain = turn_mean_stress(&points, 1.0, 3.0, 0);
+    assert_eq!(turn_settled_stress(&points, 1.0, 3.0, 0, 0.0), plain);
+    assert_eq!(turn_settled_stress(&points, 1.0, 3.0, 0, f64::NAN), plain);
+    assert_eq!(turn_settled_stress(&points, 1.0, 3.0, 0, -1.0), plain);
+    // a turn too short for a reading after the settle time keeps its plain turn stress
+    assert_eq!(turn_settled_stress(&points, 2.6, 2.9, 0, 1.0), Some(40.0));
+}
+
 fn turn(class: TurnClass, stress: Option<f64>) -> TurnResult {
     TurnResult {
         start: 0.0,
@@ -162,6 +181,7 @@ fn turn(class: TurnClass, stress: Option<f64>) -> TurnResult {
         class,
         expected_stress: None,
         stress,
+        stress_settled: stress,
     }
 }
 

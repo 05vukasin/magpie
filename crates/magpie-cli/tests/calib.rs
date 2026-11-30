@@ -4,7 +4,8 @@
 use magpie::fuzzy::{Engine as Fuzzy, INF, Mf, deviation, trap};
 use magpie_cli::calib::{
     CalibTurn, CallDump, Class, Logistic, Model, Params, StepRec, TurnInfo, auc, calib_class,
-    fit_logistic, group_of, lr_features, metrics, replay, scale_mf, solve, spearman, violations,
+    fit_logistic, group_of, lr_features, metrics, metrics_settled, replay, scale_mf, solve,
+    spearman, violations,
 };
 use magpie_cli::run::SpeakerKey;
 
@@ -160,12 +161,22 @@ fn replay_tracks_like_the_engine_and_metrics_count_turns() {
     let first = track[0].stress.expect("scored");
     let last = track[39].stress.expect("scored");
     assert!(last > first + 20.0, "{first} {last}");
-    let m = metrics(std::slice::from_ref(&call), &[track]);
+    let m = metrics(std::slice::from_ref(&call), std::slice::from_ref(&track));
     assert_eq!((m.calm.n, m.strong.n, m.neutral), (2, 2, 2));
     assert_eq!(m.auc, Some(1.0));
     assert!(m.separation.expect("both classes") > 20.0);
     // two tied ordinals per level against four distinct stresses: rho = 0.894
     assert!((m.ordinal.expect("one speaker") - 0.894_427).abs() < 1e-5);
+    // the lag-aware read leaves out the tracker's carry-over from the calm turns
+    let settled = metrics_settled(
+        std::slice::from_ref(&call),
+        std::slice::from_ref(&track),
+        0.5,
+    );
+    assert_eq!((settled.calm.n, settled.strong.n), (2, 2));
+    assert!(settled.separation > m.separation, "{settled:?} {m:?}");
+    let zero = metrics_settled(std::slice::from_ref(&call), &[track], 0.0);
+    assert_eq!(zero.separation, m.separation);
 }
 
 #[test]

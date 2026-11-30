@@ -42,6 +42,25 @@ Only corpora whose licence allows commercial use are used for anything that ship
 corpus is recorded with its source, revision, checksum and licence. Accuracy numbers will be
 added here, with the corpus and the commit they were measured on, once the harness runs.
 
+## Lag-aware turn stress
+
+The harness scores a turn by the mean stress of its speaker over the frames that end inside
+`(start, end + 0.2 s]`. The stress tracker has a time constant of about one second, so the
+first second of a turn still carries part of the previous turn's value. The calibration sets
+switch emotion every two to three seconds (real callers do not), so that carry-over is a large
+share of each turn there. Both `magpie-cli eval` and `magpie-cli calib` therefore also report a
+**lag-aware** turn stress next to the plain one: the same mean over
+`(start + settle, end + 0.2 s]`, with `settle` 1.0 s by default (`--settle <seconds>`). A turn
+too short to have any reading in that window keeps its plain turn stress, so both metrics count
+the same turns. The eval table prints it as a `TOTAL lag-aware` line (calm, strong, separation,
+strong turns read as calm); the JSON report has `stress_settled` per turn and
+`affect_settled` per call and in the totals. The call score is not affected. This is a change
+of measurement only: the engine is the same, and the plain metric stays the reference that
+earlier results were reported on.
+
+On the held-out CREMA-D actors the lag-aware read gives an ordinal correlation of 0.45 and an
+AUC of 0.80 where the plain one gives 0.37 and 0.73, for the same engine.
+
 ## Phone-channel evaluation
 
 Every evaluation can also be run as if the audio had come over a phone line. `--phone <profile>`

@@ -59,6 +59,10 @@ enum Cmd {
         /// with noise, for example `phone,noise=20,pink` (see docs/evaluation.md).
         #[arg(long, value_name = "PROFILE", default_value = "none")]
         phone: PhoneProfile,
+        /// Settle time of the lag-aware turn stress, seconds: it reads each turn from this long
+        /// after its start (reported next to the plain turn stress).
+        #[arg(long, value_name = "SECONDS", default_value_t = eval::DEFAULT_SETTLE_S)]
+        settle: f64,
     },
     /// Calibration on clean acted data (built with the `calib` feature).
     #[cfg(feature = "calib")]
@@ -83,6 +87,7 @@ fn main() -> ExitCode {
             decode,
             json,
             phone,
+            settle,
         } => run_eval(
             &labels,
             &audio,
@@ -90,6 +95,7 @@ fn main() -> ExitCode {
             decode,
             json.as_deref(),
             &phone,
+            settle,
         ),
         #[cfg(feature = "calib")]
         Cmd::Calib { cmd } => magpie_cli::calib::run(cmd),
@@ -176,6 +182,7 @@ fn run_eval(
     decode: bool,
     json: Option<&Path>,
     phone: &PhoneProfile,
+    settle: f64,
 ) -> Result<(), String> {
     let files =
         eval::label_files(labels).map_err(|e| format!("cannot list {}: {e}", labels.display()))?;
@@ -191,7 +198,9 @@ fn run_eval(
                 let audio =
                     wav::read_wav(&wav_path).map_err(|e| format!("{}: {e}", wav_path.display()))?;
                 let audio = phone.apply_audio(audio);
-                Ok(eval::evaluate_call(&name, &label, &audio, &wav_path))
+                Ok(eval::evaluate_call(
+                    &name, &label, &audio, &wav_path, settle,
+                ))
             });
         match attempt {
             Ok(report) => {

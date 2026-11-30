@@ -8,6 +8,13 @@ All notable changes to magpie are listed here. The format follows
 
 ### Changed
 
+- **Crying detector without f0 instability** (breaking for `EventConfig` literals): the
+  "unstable pitch" branch of the crying pitch cue (mean frame-to-frame f0 jump, a jitter-like
+  measure) and `EventConfig::cry_jitter_lo_st` / `cry_jitter_hi_st` are removed. Jitter and
+  shimmer do not survive phone codecs, jitter falls rather than rises under stress, and the
+  branch changed no score on the clean or the phone evaluation sets. No numeric change on
+  those sets.
+
 - **Rule thresholds calibrated on clean acted speech** (numeric change): in the `deviation`
   rule base the pitch-range terms are twice as wide on the widening side (high from z 1 to 3),
   the pause-share terms half as wide (high from +0.075 to +0.175) and rule D10 weighs 0.2.
@@ -38,6 +45,14 @@ All notable changes to magpie are listed here. The format follows
   a README per crate and a crate-level example that runs as a doctest. No numeric change.
 
 ### Added
+
+- **Lag-aware turn stress** in `magpie-cli eval` and `magpie-cli calib`: each turn is also
+  read from `--settle` seconds (1.0 by default) after its start, reported next to the plain
+  turn stress (`TOTAL lag-aware` line, `stress_settled` and `affect_settled` in the JSON,
+  `settle` rows in the calibration tables). Measurement only; see `docs/evaluation.md`.
+- **Provisional articulation rate** `RateFeatures::artic_rate_early` (from
+  `RateConfig::min_nuclei_early`, 4 nuclei, on) for short turns. The engine does not use it
+  yet.
 
 - **Calibration tooling**: `magpie-cli calib` (feature `calib`): `dump` runs the engine with a
   trace of the fuzzy rule inputs (`magpie::fuzzy::trace`, feature `calib-trace` of the library,
