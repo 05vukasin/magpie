@@ -463,7 +463,7 @@ pub fn evaluate_call(name: &str, label: &Label, audio: &Audio, audio_path: &Path
         });
         events.push((f.speaker, f.events));
     });
-    let measured = engine.call_score();
+    let measured = engine.call_score_at(audio_end_ms(audio.samples.len()));
     let wall_s = started.elapsed().as_secs_f64();
 
     let turns: Vec<TurnResult> = label
@@ -842,4 +842,10 @@ pub fn label_files(dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
     }
     out.sort();
     Ok(out)
+}
+
+/// End of a 16 kHz recording of `samples` samples, in milliseconds.
+#[must_use]
+pub fn audio_end_ms(samples: usize) -> u64 {
+    u64::try_from(samples).unwrap_or(u64::MAX) / 16
 }

@@ -1116,6 +1116,8 @@ impl Analysis {
             loudness_shift_db: cues.loudness_dev_db,
             arousal,
             constrained: Some(constrained.max(ev.restricted)),
+            // TODO(low arousal): fill from a flat / slow / quiet detector relative to the speaker.
+            flat: None,
         });
         let frame = Frame {
             t_ms,
@@ -1138,6 +1140,8 @@ impl Analysis {
                 shout: ev.shout > EVENT_ON,
                 scream: ev.scream > EVENT_ON,
             },
+            // TODO(third-party voice): needs a voice outside the scored speakers.
+            third_party_shout: None,
         };
         (frame, step)
     }
@@ -1349,5 +1353,11 @@ impl Engine {
     #[must_use]
     pub fn call_score(&self) -> CallScore {
         self.score.finish()
+    }
+
+    /// The call severity for a call that ended at `end_ms` (enables the cut-off alert).
+    #[must_use]
+    pub fn call_score_at(&self, end_ms: u64) -> CallScore {
+        self.score.finish_at(ms_to_s(end_ms))
     }
 }

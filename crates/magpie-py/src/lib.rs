@@ -540,7 +540,8 @@ fn analyze<'py>(
             let mut engine = Engine::new(EngineConfig::default());
             let mut frames: Vec<Frame> = Vec::new();
             drive(&mut engine, &audio, &segments, |f| frames.push(f.clone()));
-            let score = engine.call_score();
+            let end_ms = u64::try_from(audio.len()).unwrap_or(u64::MAX) / 16;
+            let score = engine.call_score_at(end_ms);
             Ok((frames, score))
         })
     })?;
