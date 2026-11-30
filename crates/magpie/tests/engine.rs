@@ -13,9 +13,9 @@
     clippy::cast_sign_loss
 )]
 
-use magpie::Band;
 use magpie::engine::{Engine, EngineConfig, Frame};
 use magpie::frame::SAMPLE_RATE;
+use magpie::{AlertKind, Band};
 
 const SR: f64 = SAMPLE_RATE as f64;
 
@@ -450,4 +450,376 @@ fn chunk_size_does_not_change_rate_and_modulation() {
         assert_eq!(a, b, "chunk {chunk}");
         assert_eq!(ea.call_score(), eb.call_score(), "chunk {chunk}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Low vocal arousal and third voices. Every voice below is generated here: harmonic series on a
+// moving f0 under a syllable envelope, seeded noise and digital silence.
+
+/// A voice whose f0 follows `f0_at(t)` (Hz, `t` in seconds from the start of the segment):
+/// harmonics with amplitudes `h^-power`, tapered to 0 between 3.5 and 4 kHz (so a moving f0
+/// never switches a harmonic on or off abruptly), peak at most `amp`, under a raised-cosine
+/// syllable envelope at `syll_hz` with troughs at a tenth of the peak.
+fn voice(secs: f64, f0_at: &dyn Fn(f64) -> f64, power: f64, amp: f64, syll_hz: f64) -> Vec<f32> {
+    let tau = 2.0 * std::f64::consts::PI;
+    let n = (secs * SR) as usize;
+    let weights: Vec<f64> = (1..=64).map(|h| f64::from(h).powf(-power)).collect();
+    let mut phase = 0.0f64;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f64 / SR;
+        let f0 = f0_at(t);
+        phase = (phase + tau * f0 / SR) % tau;
+        let (mut v, mut norm) = (0.0f64, 0.0f64);
+        for (h, w) in (1u32..).zip(&weights) {
+            let fh = f64::from(h) * f0;
+            if fh >= 4000.0 {
+                break;
+            }
+            let taper = ((4000.0 - fh) / 500.0).min(1.0);
+            v += taper * w * (f64::from(h) * phase).sin();
+            norm += taper * w;
+        }
+        let env = 0.1 + 0.9 * (0.5 - 0.5 * (tau * syll_hz * t).cos());
+        out.push((amp * env * v / norm.max(1e-9)) as f32);
+    }
+    out
+}
+
+/// An ordinary, lively voice around 150 Hz: f0 moving about plus and minus 3 st at 0.6 Hz and
+/// 1 st at 1.7 Hz (a pitch range near 6 st over 2 s), five syllables per second.
+fn varied(secs: f64) -> Vec<f32> {
+    let tau = 2.0 * std::f64::consts::PI;
+    voice(
+        secs,
+        &|t| {
+            let st = 3.0 * (tau * 0.6 * t).sin() + (tau * 1.7 * t + 1.0).sin();
+            raise(150.0, st)
+        },
+        1.5,
+        0.5,
+        5.0,
+    )
+}
+
+/// A monotone voice: constant f0, `syll_hz` syllables per second, peak at most `amp`.
+fn monotone(secs: f64, f0: f64, amp: f64, syll_hz: f64) -> Vec<f32> {
+    voice(secs, &|_| f0, 1.5, amp, syll_hz)
+}
+
+/// Digital silence.
+fn zeros(secs: f64) -> Vec<f32> {
+    vec![0.0; (secs * SR) as usize]
+}
+
+/// Whisper-like sound: seeded white noise (no periodicity at all) at a low level under a deep
+/// syllable envelope (troughs at 5 % of the peak, four syllables per second).
+fn whisper_like(secs: f64) -> Vec<f32> {
+    let tau = 2.0 * std::f64::consts::PI;
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    (0..(secs * SR) as usize)
+        .map(|i| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let u = ((state >> 40) as f64 / f64::from(1u32 << 24)) * 2.0 - 1.0;
+            let t = i as f64 / SR;
+            let env = 0.05 + 0.95 * (0.5 - 0.5 * (tau * 4.0 * t).cos());
+            (0.1 * env * u) as f32
+        })
+        .collect()
+}
+
+/// 20 s of lively voice, then 15 s of a monotone, slower voice with long pauses: five times a
+/// 0.8 s pause followed by 2.2 s of speech on a constant f0 a little below the usual, at 2.5
+/// syllables per second.
+fn lively_then_flat() -> Vec<f32> {
+    let mut x = varied(20.0);
+    for _ in 0..5 {
+        x.extend(zeros(0.8));
+        x.extend(monotone(2.2, 140.0, 0.5, 2.5));
+    }
+    x
+}
+
+fn flat_of(f: &Frame) -> f32 {
+    f.low_arousal.unwrap_or(0.0)
+}
+
+#[test]
+fn ordinary_varied_voice_never_reads_low_arousal() {
+    let (frames, engine) = run(&varied(30.0), 1600);
+    assert!(frames.len() >= 295, "{} frames", frames.len());
+    for f in &frames {
+        assert!(flat_of(f) < 0.3, "low arousal {} at {}", flat_of(f), f.t_ms);
+    }
+    // nothing is inferred from the first seconds: not measured before 10 s of speech
+    assert!(
+        frames
+            .iter()
+            .filter(|f| f.t_ms < 9_500)
+            .all(|f| f.low_arousal.is_none())
+    );
+    // measured once the speaker has the history, on every read step
+    let late: Vec<&Frame> = frames.iter().filter(|f| f.t_ms > 12_000).collect();
+    assert!(!late.is_empty());
+    assert!(late.iter().all(|f| f.low_arousal.is_some()));
+    let call = engine.call_score();
+    assert!(!call.low_arousal);
+    assert!(call.low_arousal_s < 0.05, "{}", call.low_arousal_s);
+}
+
+#[test]
+fn monotone_slow_paused_voice_reads_low_arousal() {
+    let (frames, engine) = run(&lively_then_flat(), 1600);
+    for f in frames.iter().filter(|f| f.t_ms <= 20_000) {
+        assert!(flat_of(f) < 0.3, "low arousal {} at {}", flat_of(f), f.t_ms);
+    }
+    // not before the evidence has been held for 3 s (the change is at 20 s)
+    for f in frames.iter().filter(|f| f.t_ms <= 22_500) {
+        assert!(flat_of(f) <= 0.5, "too early: {} at {}", flat_of(f), f.t_ms);
+    }
+    let last = frames
+        .iter()
+        .rev()
+        .find(|f| f.low_arousal.is_some())
+        .expect("a measured step");
+    assert!(last.t_ms > 33_000, "last measured step at {}", last.t_ms);
+    assert!(
+        flat_of(last) > 0.5,
+        "low arousal {} at the end",
+        flat_of(last)
+    );
+    let on: Vec<&Frame> = frames
+        .iter()
+        .filter(|f| f.t_ms > 27_000 && f.low_arousal.is_some())
+        .collect();
+    assert!(!on.is_empty());
+    assert!(on.iter().all(|f| flat_of(f) > 0.5), "flat stretch broke");
+    // a voiced, monotone voice is not a whisper
+    assert!(on.iter().all(|f| f.events.restricted <= 0.5));
+    let call = engine.call_score();
+    assert!(call.low_arousal, "low arousal {} s", call.low_arousal_s);
+    assert!(call.low_arousal_s >= 1.0);
+    assert!(call.speakers[0].low_arousal_s > 0.0);
+}
+
+#[test]
+fn abrupt_quiet_monotone_after_agitation_reads_low_arousal() {
+    let tau = 2.0 * std::f64::consts::PI;
+    // agitated: high, widely moving f0 (plus and minus 4 st and 1.5 st), flatter spectrum,
+    // six syllables per second
+    let mut x = voice(
+        10.0,
+        &|t| {
+            raise(
+                260.0,
+                4.0 * (tau * 1.3 * t).sin() + 1.5 * (tau * 3.1 * t).sin(),
+            )
+        },
+        0.8,
+        0.5,
+        6.0,
+    );
+    // then abruptly monotone, lower, 14 dB quieter and half as fast
+    x.extend(monotone(10.0, 200.0, 0.1, 3.0));
+    let (frames, _) = run(&x, 1600);
+    assert!(
+        frames
+            .iter()
+            .filter(|f| f.t_ms < 9_500)
+            .all(|f| f.low_arousal.is_none())
+    );
+    let late: Vec<&Frame> = frames
+        .iter()
+        .filter(|f| f.t_ms > 16_000 && f.low_arousal.is_some())
+        .collect();
+    assert!(late.len() > 20, "{} measured late steps", late.len());
+    assert!(
+        late.iter().all(|f| flat_of(f) > 0.5),
+        "{:?}",
+        late.iter().map(|f| flat_of(f)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn whisper_like_sound_is_restricted_not_low_arousal() {
+    let mut x = varied(20.0);
+    x.extend(whisper_like(10.0));
+    let (frames, engine) = run(&x, 1600);
+    for f in &frames {
+        assert!(
+            flat_of(f) <= 0.5,
+            "low arousal {} at {}",
+            flat_of(f),
+            f.t_ms
+        );
+    }
+    assert!(
+        frames
+            .iter()
+            .filter(|f| f.t_ms > 22_000)
+            .any(|f| f.restricted_speech),
+        "the whisper was never read as restricted speech"
+    );
+    assert!(!engine.call_score().low_arousal);
+}
+
+/// Feeds the caller (speaker 0) and, when given, a third voice (speaker 9) in alternating
+/// 100 ms chunks, as two live channels would arrive. The third voice starts at `third_at_ms`.
+fn two_channels(
+    engine: &mut Engine,
+    caller: &[f32],
+    third: Option<(&[f32], u64)>,
+    out: &mut Vec<Frame>,
+) {
+    let chunk = 1600;
+    let total = caller.len().max(third.map_or(0, |(x, at)| {
+        x.len() + (at as usize) * (SAMPLE_RATE as usize / 1000)
+    }));
+    for k in 0..total.div_ceil(chunk) {
+        let t = (k * 100) as u64;
+        if let Some(part) = caller.chunks(chunk).nth(k) {
+            engine.push(0, part, t, |f| out.push(f.clone()));
+        }
+        if let Some((x, at)) = third
+            && t >= at
+            && (t - at).is_multiple_of(100)
+            && let Some(part) = x.chunks(chunk).nth(((t - at) / 100) as usize)
+        {
+            engine.push(9, part, t, |f| out.push(f.clone()));
+        }
+    }
+}
+
+/// A third voice: 4 s of ordinary speech (its own baseline), then 4 s of shouting (an octave
+/// higher, a much flatter spectrum, the same peak level as after phone gain control).
+fn third_voice() -> Vec<f32> {
+    let mut x = monotone(4.0, 150.0, 0.5, 4.0);
+    x.extend(voice(4.0, &|_| raise(150.0, 12.0), 0.3, 0.5, 3.0));
+    x
+}
+
+#[test]
+fn marked_third_voice_shouting_is_an_alert_and_never_scored() {
+    let caller = varied(12.0);
+    let third = third_voice();
+
+    let mut alone = Engine::default();
+    let mut alone_frames = Vec::new();
+    two_channels(&mut alone, &caller, None, &mut alone_frames);
+
+    let mut marked = Engine::default();
+    assert!(!marked.is_third_party(9));
+    marked.mark_third_party(9);
+    marked.mark_third_party(9);
+    assert!(marked.is_third_party(9));
+    assert!(!marked.is_third_party(0));
+    let mut frames = Vec::new();
+    two_channels(
+        &mut marked,
+        &caller,
+        Some((third.as_slice(), 2_000)),
+        &mut frames,
+    );
+
+    // the third voice is analysed and delivered, flagged, never with a low-arousal reading
+    let theirs: Vec<&Frame> = frames.iter().filter(|f| f.speaker == 9).collect();
+    assert!(theirs.len() > 70, "{} third-party frames", theirs.len());
+    assert!(
+        theirs
+            .iter()
+            .all(|f| f.third_party && f.low_arousal.is_none())
+    );
+    assert!(
+        theirs
+            .iter()
+            .filter(|f| f.t_ms > 6_500)
+            .any(|f| f.events.shout > 0.5),
+        "the shout was not detected"
+    );
+    assert!(
+        frames
+            .iter()
+            .filter(|f| f.speaker == 0)
+            .all(|f| !f.third_party)
+    );
+
+    let call = marked.call_score();
+    let shouts: Vec<_> = call
+        .alerts
+        .iter()
+        .filter(|a| a.kind == AlertKind::ThirdPartyShouting)
+        .collect();
+    assert!(!shouts.is_empty(), "no third-party shouting alert");
+    assert!(
+        shouts.iter().all(|a| a.t_start >= 6.0 && a.t_end <= 10.5),
+        "{shouts:?}"
+    );
+    // not scored as a caller: only speaker 0, and the score is the caller's alone
+    assert!(call.speakers.iter().all(|s| s.speaker == 0));
+    let base = alone.call_score();
+    assert!((call.score - base.score).abs() < 1e-9);
+    assert_eq!(call.band, base.band);
+    assert_eq!(call.episodes, base.episodes);
+    assert_eq!(call.speakers, base.speakers);
+    assert!(
+        base.alerts
+            .iter()
+            .all(|a| a.kind != AlertKind::ThirdPartyShouting)
+    );
+    // the caller's own frames do not change
+    let own: Vec<&Frame> = frames.iter().filter(|f| f.speaker == 0).collect();
+    let own_alone: Vec<&Frame> = alone_frames.iter().collect();
+    assert_eq!(own, own_alone);
+
+    // unmarked, the same voice is scored as a speaker and raises no third-party alert
+    let mut unmarked = Engine::default();
+    let mut other = Vec::new();
+    two_channels(
+        &mut unmarked,
+        &caller,
+        Some((third.as_slice(), 2_000)),
+        &mut other,
+    );
+    let call = unmarked.call_score();
+    assert!(call.speakers.iter().any(|s| s.speaker == 9));
+    assert!(
+        call.alerts
+            .iter()
+            .all(|a| a.kind != AlertKind::ThirdPartyShouting)
+    );
+    assert!(other.iter().all(|f| !f.third_party));
+}
+
+#[test]
+fn low_arousal_and_third_voice_are_deterministic_and_chunk_independent() {
+    let x = lively_then_flat();
+    let (a, ea) = run(&x, 1600);
+    let (b, eb) = run(&x, 1600);
+    assert!(a.iter().any(|f| flat_of(f) > 0.5));
+    assert_eq!(a, b);
+    assert_eq!(ea.call_score(), eb.call_score());
+    for chunk in [160, 4_000] {
+        let (c, ec) = run(&x, chunk);
+        assert_eq!(a, c, "chunk {chunk}");
+        assert_eq!(ea.call_score(), ec.call_score(), "chunk {chunk}");
+    }
+
+    let caller = varied(12.0);
+    let third = third_voice();
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let mut engine = Engine::default();
+        engine.mark_third_party(9);
+        let mut frames = Vec::new();
+        two_channels(
+            &mut engine,
+            &caller,
+            Some((third.as_slice(), 2_000)),
+            &mut frames,
+        );
+        runs.push((frames, engine.call_score()));
+    }
+    assert_eq!(runs[0], runs[1]);
 }
