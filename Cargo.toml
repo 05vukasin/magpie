@@ -1,14 +1,53 @@
 [workspace]
-resolver = "2"
-members = ["magpie", "magpie-cli"]
+resolver = "3"
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.0.1"
-edition = "2021"
+edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/05vukasin/magpie"
-rust-version = "1.75"
+rust-version = "1.100"
 
+[workspace.dependencies]
+magpie-affect = { path = "crates/magpie" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+
+# Unwinding, not abort: a host that embeds magpie (a call server, a Python or Node binding) can
+# catch a panic on one hostile stream and keep the process alive. Portable: no target-cpu=native;
+# the speed numbers in docs/performance.md are measured with this profile.
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+panic = "unwind"
+opt-level = 3
+
+# Release build with symbols and thin LTO: for profilers (perf, heaptrack) and fast iteration on
+# speed work.
+[profile.profiling]
+inherits = "release"
+debug = true
+lto = "thin"
+codegen-units = 16
+
+# For a future fuzzer: optimized, but with debug assertions and overflow checks on, so silent
+# wraparounds become (caught) panics, unwinding so a panic is recorded, and line tables for
+# backtraces.
+[profile.fuzz]
+inherits = "release"
+lto = false
+codegen-units = 16
+panic = "unwind"
+debug-assertions = true
+overflow-checks = true
+debug = "line-tables-only"

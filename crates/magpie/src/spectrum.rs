@@ -19,7 +19,7 @@
 //!   research/voice-quality.md writes this one.
 //! - **hammarberg**: peak `L` in [300, 2000) minus peak `L` in [2000, 3400], dB (eGeMAPS uses
 //!   0 to 2 kHz and 2 to 5 kHz). Falls with effort.
-//! - **hf_ratio**: `E[2000, 3400] / E[300, 3400]`, 0 to 1.
+//! - **`hf_ratio`**: `E[2000, 3400] / E[300, 3400]`, 0 to 1.
 //! - **flatness**: geometric over arithmetic mean of `P + 1e-12`, 0 to 1 (digital silence is 1).
 //! - **centroid**: power-weighted mean frequency, Hz.
 //! - **rolloff**: lowest bin frequency at which the cumulative band energy reaches
@@ -45,7 +45,17 @@
 //! goes in with a zero imaginary part (simple rather than fastest: two 1024-point transforms
 //! per frame cost a few microseconds).
 
-use crate::frame::{hann, prepare, FRAME_LEN, SAMPLE_RATE};
+// DSP code: sample counts, bin indices and lags (all far below 2^23, so exact in f32) are cast
+// to floats, f64 accumulators are narrowed to f32 outputs on purpose, and non-negative, clamped
+// floats are cast back to indices. These casts are the arithmetic, not accidents.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
+use crate::frame::{FRAME_LEN, SAMPLE_RATE, hann, prepare};
 
 /// FFT size of both analyses.
 pub const NFFT: usize = 1024;
@@ -253,7 +263,7 @@ struct Bins {
 const DF: f64 = SAMPLE_RATE as f64 / NFFT as f64;
 
 fn bin_ceil(hz: f32) -> usize {
-    let b = (hz as f64 / DF).ceil();
+    let b = (f64::from(hz) / DF).ceil();
     if b.is_finite() && b > 0.0 {
         (b as usize).min(NFFT / 2)
     } else {
@@ -262,7 +272,7 @@ fn bin_ceil(hz: f32) -> usize {
 }
 
 fn bin_floor(hz: f32) -> usize {
-    let b = (hz as f64 / DF).floor();
+    let b = (f64::from(hz) / DF).floor();
     if b.is_finite() && b > 0.0 {
         (b as usize).min(NFFT / 2)
     } else {
@@ -271,6 +281,8 @@ fn bin_floor(hz: f32) -> usize {
 }
 
 /// The spectral-shape cues of a power spectrum with bins of `DF` Hz.
+// p, f, l, x, n: power, frequency, level and regression notation of the formulas above
+#[allow(clippy::many_single_char_names)]
 fn band_features(p: &[f32], b: Bins, rolloff: f64) -> SpectralFeatures {
     let floor_db = 10.0 * EPS.log10();
     let (mut total, mut low_a, mut high_a, mut hf, mut num_c, mut ln_sum) =
@@ -280,7 +292,7 @@ fn band_features(p: &[f32], b: Bins, rolloff: f64) -> SpectralFeatures {
     let mut n = 0f64;
     let hi = b.hi.min(p.len().saturating_sub(1));
     for (k, &pk) in p.iter().enumerate().take(hi + 1).skip(b.lo) {
-        let pk = (pk as f64).max(0.0);
+        let pk = f64::from(pk).max(0.0);
         let f = k as f64 * DF;
         let l = 10.0 * (pk + EPS).log10();
         total += pk;
@@ -329,7 +341,7 @@ fn band_features(p: &[f32], b: Bins, rolloff: f64) -> SpectralFeatures {
     let mut cum = 0f64;
     let mut roll = hi as f64 * DF;
     for (k, &pk) in p.iter().enumerate().take(hi + 1).skip(b.lo) {
-        cum += (pk as f64).max(0.0);
+        cum += f64::from(pk).max(0.0);
         if cum >= target {
             roll = k as f64 * DF;
             break;
@@ -387,9 +399,9 @@ impl Spectrum {
             hf: inside(bin_ceil(cfg.hf_hz)),
         };
         let rolloff = if cfg.rolloff.is_finite() {
-            cfg.rolloff.clamp(0.01, 1.0) as f64
+            f64::from(cfg.rolloff.clamp(0.01, 1.0))
         } else {
-            ROLLOFF as f64
+            f64::from(ROLLOFF)
         };
         let sr = SAMPLE_RATE as f32;
         let half_q = cfg.cpps_quef_bins.clamp(1, 15) / 2;
@@ -446,6 +458,8 @@ impl Spectrum {
 
     /// Feeds one 40 ms frame ([`CEPS_LEN`] samples) to the cepstral history and returns the
     /// CPPS of the smoothed cepstrum, dB.
+    // m, n, i, s, v, q: window, count, index and regression notation of the CPPS method
+    #[allow(clippy::many_single_char_names)]
     pub fn cepstral(&mut self, frame: &[f32]) -> f32 {
         let frame = &frame[..frame.len().min(CEPS_LEN)];
         prepare(frame, 0.0, &self.win_long, &mut self.buf);
@@ -456,13 +470,13 @@ impl Spectrum {
         let (lo, hi) = (self.bins.lo, self.bins.hi);
         let sum: f64 = self.power[lo..=hi]
             .iter()
-            .map(|&p| 10.0 * (p as f64 + EPS).log10())
+            .map(|&p| 10.0 * (f64::from(p) + EPS).log10())
             .sum();
         let mean = (sum / (hi - lo + 1) as f64) as f32;
         let half = NFFT / 2;
         for k in 0..=half {
             let l = if k >= lo && k <= hi {
-                (10.0 * (self.power[k] as f64 + EPS).log10()) as f32
+                (10.0 * (f64::from(self.power[k]) + EPS).log10()) as f32
             } else {
                 mean
             };
@@ -480,7 +494,7 @@ impl Spectrum {
         let first = self.q_lo - self.half_q;
         let re = self.fft.re();
         for i in 0..width {
-            let c = re[first + i] as f64 / NFFT as f64;
+            let c = f64::from(re[first + i]) / NFFT as f64;
             self.hist[row + i] = (10.0 * (c * c + EPS).log10()) as f32;
         }
         self.hist_pos = (self.hist_pos + 1) % self.hist_rows;
@@ -490,7 +504,7 @@ impl Spectrum {
         for i in 0..width {
             let mut s = 0f64;
             for r in 0..self.hist_n {
-                s += self.hist[r * width + i] as f64;
+                s += f64::from(self.hist[r * width + i]);
             }
             self.avg[i] = (s / self.hist_n as f64) as f32;
         }
@@ -503,7 +517,7 @@ impl Spectrum {
             let i = q - first;
             let s: f64 = self.avg[(i - self.half_q)..=(i + self.half_q)]
                 .iter()
-                .map(|&v| v as f64)
+                .map(|&v| f64::from(v))
                 .sum();
             let v = s / m as f64;
             let x = q as f64;

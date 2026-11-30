@@ -1,6 +1,6 @@
 # Speaking rate, articulation rate, pauses and hesitation without ASR
 
-Research notes for magpie (Apache-2.0, deterministic, telephone speech, Bosnian callers).
+Research notes for magpie (Apache-2.0, deterministic, telephone speech).
 Compiled 2026-11-30 by a read-only web research pass. Facts carry a citation; anything marked
 **Proposal** is our own design and has not been validated. "not reported" means the figure was
 not found in the sources read.

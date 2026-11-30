@@ -227,6 +227,7 @@ impl Reading {
     }
 
     /// The same reading with an uncertainty band.
+    #[must_use]
     pub fn with_band(mut self, lo: f32, hi: f32) -> Self {
         self.stress_lo = Some(lo);
         self.stress_hi = Some(hi);
@@ -595,6 +596,9 @@ impl ScoreBuilder {
     }
 
     /// Scores the steps pushed so far. Can be called repeatedly while the call goes on.
+    // One pass over the call that reads top to bottom like the reference implementation;
+    // splitting it would scatter the shared per-call state across helpers.
+    #[allow(clippy::too_many_lines)]
     pub fn finish(&self) -> CallScore {
         let cfg = &self.config;
         let hop = self.hop;
@@ -624,12 +628,12 @@ impl ScoreBuilder {
             restricted_total += restricted_s;
             let counts = speech_s >= cfg.min_speaker_s;
             let cries = counts && cry_s >= cfg.event_min_s;
-            let yells = counts && yell_s >= cfg.event_min_s;
+            let yelling = counts && yell_s >= cfg.event_min_s;
             if cries {
                 cry_total += cry_s;
                 first_cry = min_opt(first_cry, first_where(t, has(CRYING)));
             }
-            if yells {
+            if yelling {
                 yell_total += yell_s;
                 first_yell = min_opt(first_yell, first_where(t, has(YELLING)));
             }
@@ -683,7 +687,7 @@ impl ScoreBuilder {
             if cries {
                 severity = severity.max(cfg.cry_floor);
             }
-            if yells {
+            if yelling {
                 severity = severity.max(cfg.yell_floor);
             }
             let t_last = t[n - 1];
@@ -918,11 +922,11 @@ struct CalmPeak {
 /// start is within the gap of the previous end merge.
 fn find_episodes(t: &[f64], s: &[f64], cfg: &Config) -> Vec<(usize, usize)> {
     fn push_merged(out: &mut Vec<(usize, usize)>, t: &[f64], gap: f64, (a, b): (usize, usize)) {
-        if let Some(last) = out.last_mut() {
-            if t[a] - t[last.1] <= gap {
-                last.1 = b;
-                return;
-            }
+        if let Some(last) = out.last_mut()
+            && t[a] - t[last.1] <= gap
+        {
+            last.1 = b;
+            return;
         }
         out.push((a, b));
     }
@@ -1101,22 +1105,15 @@ fn first_max<'a, T: 'a>(
 
 fn clamp01(x: f64) -> f64 {
     let x = if x > 0.0 { x } else { 0.0 };
-    if x < 1.0 {
-        x
-    } else {
-        1.0
-    }
+    if x < 1.0 { x } else { 1.0 }
 }
 
 fn plural(n: usize) -> &'static str {
-    if n > 1 {
-        "s"
-    } else {
-        ""
-    }
+    if n > 1 { "s" } else { "" }
 }
 
 /// Seconds as minutes:seconds, e.g. 75.4 -> "1:15".
+#[allow(clippy::cast_possible_truncation)] // call lengths in seconds fit an i64 many times over
 fn mmss(sec: f64) -> String {
     let m = (sec / 60.0).floor() as i64;
     let s = sec.rem_euclid(60.0) as i64;
@@ -1158,6 +1155,8 @@ impl fmt::Write for StackStr {
 }
 
 #[cfg(test)]
+// exact comparisons on purpose: these check bit-exact rounding and summation order
+#[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
 

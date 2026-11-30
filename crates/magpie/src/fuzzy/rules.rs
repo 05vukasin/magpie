@@ -21,8 +21,8 @@
 ///   of calm ([`RuleBase::constrained_floor`](crate::fuzzy::RuleBase::constrained_floor) = 1).
 pub mod deviation {
     use crate::fuzzy::{
-        trap, tri, Engine, Mf, Rule, RuleBase, Var, VarDef, HIGH, INF, LOW, MEDIUM, NORMAL,
-        STRESS_TERMS, YES,
+        Engine, HIGH, INF, LOW, MEDIUM, Mf, NORMAL, Rule, RuleBase, STRESS_TERMS, Var, VarDef, YES,
+        trap, tri,
     };
 
     /// Pitch, semitones above (+) or below (-) the speaker's baseline median.
@@ -295,8 +295,8 @@ pub mod deviation {
 /// speech is only reported (`constrained_floor` = 0), as in the reference.
 pub mod legacy {
     use crate::fuzzy::{
-        trap, tri, Engine, Mf, Rule, RuleBase, Var, VarDef, FAST, HIGH, INF, LOW, MEDIUM, NEUTRAL,
-        NO, NORMAL, STRESS_TERMS, YES,
+        Engine, FAST, HIGH, INF, LOW, MEDIUM, Mf, NEUTRAL, NO, NORMAL, Rule, RuleBase,
+        STRESS_TERMS, Var, VarDef, YES, trap, tri,
     };
 
     /// p(angry) + p(disgusted) + p(fearful) + p(sad).

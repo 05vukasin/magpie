@@ -1,9 +1,20 @@
 //! Call severity: the reference tests with the same numbers, plus edge cases.
 //! Every fixture is a synthetic stress track at 10 Hz.
 
+// Exact comparisons on purpose: the expected numbers are those of the reference
+// implementation, and the port must match them bit for bit. Fixture tracks are built from
+// small step counts, so the index/float casts are exact.
+#![allow(
+    clippy::assert_is_empty, // assert!(x.is_empty()) reads like the reference tests
+    clippy::float_cmp,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+
 use magpie::score::{
-    call_score, combine, Band, CallScore, Reading, ReasonKind, ScoreBuilder, Step, VocalEvents,
-    BETA,
+    BETA, Band, CallScore, Reading, ReasonKind, ScoreBuilder, Step, VocalEvents, call_score,
+    combine,
 };
 
 const HOP: f64 = 0.1;
@@ -220,10 +231,10 @@ fn uncertain_peak_is_only_possible_and_counts_at_its_confident_level() {
     // "highly distressed".
     let mut steps = track(&[sp(0, 60.0, 20.0), sp(0, 2.5, 72.0), sp(0, 60.0, 20.0)]);
     for step in &mut steps {
-        if let Some(r) = step.active.as_mut() {
-            if r.stress == 72.0 {
-                r.stress_lo = Some(42.0);
-            }
+        if let Some(r) = step.active.as_mut()
+            && r.stress == 72.0
+        {
+            r.stress_lo = Some(42.0);
         }
     }
     let r = call_score(&steps, HOP);
@@ -432,10 +443,11 @@ fn restricted_speech_is_reported_but_never_folded_in() {
     );
     assert_eq!(r.score, plain.score);
     assert!((r.restricted_s - 5.0).abs() < 1e-9);
-    assert!(r
-        .reasons
-        .iter()
-        .any(|x| x.kind == ReasonKind::RestrictedSpeech));
+    assert!(
+        r.reasons
+            .iter()
+            .any(|x| x.kind == ReasonKind::RestrictedSpeech)
+    );
 }
 
 #[test]

@@ -1,0 +1,72 @@
+# Concepts
+
+## Change, not category
+
+People differ a lot: one speaker's calm pitch is another's raised voice. magpie therefore
+never asks "does this voice sound stressed?" on an absolute scale. Every cue (pitch in
+semitones, level and loudness in dB, spectral tilt, alpha ratio, CPPS, speaking rate, pauses)
+is compared with the same speaker's own running baseline in this call.
+
+The baseline (`baseline` module) is a fixed-size histogram per cue: its median is the
+speaker's usual value and its MAD (median absolute deviation) the usual spread. A cue becomes
+a shift (`x - median`, for cues with natural units such as semitones or dB) or a robust z
+(`(x - median) / (1.4826 * MAD)`, for unitless cues). The baseline needs a warm-up before it
+answers, follows slow drift, and can be frozen during an episode so that a long outburst does
+not become the new normal.
+
+## Trackers
+
+Readings arrive once per analysis window and many windows have none (silence, the other
+person talking). The trackers (`track` module) turn them into smooth functions of time:
+
+- **Kalman**: one number (arousal, pitch, loudness). During a gap the value stays and its
+  uncertainty grows, so the band widens until the speaker is heard again. A window that is
+  mostly silence moves the value less.
+- **Dirichlet**: a mix of categories (for example emotion labels) as soft evidence that is
+  slowly forgotten; the mean is a blend, the spread says how sure the blend is.
+- **Beta**: a yes/no event such as crying, decaying towards its prior once it stops.
+
+Invalid input (NaN, negative time steps, zero weights) is ignored and leaves the tracker as
+it was.
+
+## Fuzzy rules
+
+Stress is computed by a small Mamdani fuzzy system (`fuzzy` module). Each input has three
+terms (low, medium, high); rules read like sentences ("pitch up and spectrum flatter -> high
+stress"); a rule with a missing input is skipped. The result is a stress value 0 to 100, its
+degrees of membership in low / medium / high, the list of rules that fired with their
+strength, and an uncertainty band: the same rules on inputs moved by one standard deviation
+up and down.
+
+The default rule base (`deviation`) works on baseline-relative cues. A second base
+(`legacy`) reproduces the reference rules on their original inputs with the same numbers.
+
+## Restricted speech is never calm
+
+A speaker who cannot talk freely may whisper, go very quiet or pause a lot. On loudness and
+pitch alone that looks like low stress. magpie reports it as a separate output,
+`constrained` (0 to 1), and in the default rule base a high `constrained` value lifts the
+medium degree and caps the low degree, so restricted speech is never read as calm. At call
+level it is reported beside the score (seconds of possibly restricted speech) and never
+folded into it.
+
+## Episodes and call severity
+
+People judge an experience by its worst moments and how it ended, not by its average, and
+nobody stays at peak stress for twenty minutes. A mean over the call would dilute exactly the
+moments that matter. Call severity (`score` module) is therefore built from episodes:
+
+1. For each speaker, an episode opens when stress reaches a high threshold and closes when it
+   falls below a lower one (hysteresis). Close episodes merge; an episode needs a minimum of
+   speech, and a speaker needs a minimum of speech in total.
+2. An episode is as intense as its worst few seconds. It is confirmed only when the lower
+   edge of the uncertainty band is also high; an unconfirmed episode counts at its confident
+   level and is reported as "possible".
+3. Episodes combine as independent evidence (noisy-OR): one outburst at 85 gives 85, two give
+   91, three give 95, never above 100.
+4. Unmistakable vocal events (crying, screaming, yelling for long enough) set a floor.
+5. A call without episodes scores its worst seconds of the confident level, so calm calls
+   stay low.
+
+The score comes with a range, a plain-language band (calm, tense, distressed, highly
+distressed, acute crisis) and reasons with times.

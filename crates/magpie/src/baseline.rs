@@ -33,6 +33,16 @@
 //! form for f0 and level. [`Baseline::z`] gives the robust z,
 //! `(x - median) / (1.4826 * max(MAD, mad_floor))`, for unitless cues.
 
+// DSP code: sample counts, bin indices and lags (all far below 2^23, so exact in f32) are cast
+// to floats, f64 accumulators are narrowed to f32 outputs on purpose, and non-negative, clamped
+// floats are cast back to indices. These casts are the arithmetic, not accidents.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 use crate::frame::FrameFeatures;
 
 /// Values a baseline needs before it reports deviations (10 s of voiced 10 ms frames).
@@ -161,15 +171,19 @@ impl Baseline {
             && cfg.bin_width.is_finite()
             && cfg.bin_width > 0.0;
         let (lo, hi, w) = if ok {
-            (cfg.lo as f64, cfg.hi as f64, cfg.bin_width as f64)
+            (
+                f64::from(cfg.lo),
+                f64::from(cfg.hi),
+                f64::from(cfg.bin_width),
+            )
         } else {
             let d = BaselineConfig::DEFAULT;
-            (d.lo as f64, d.hi as f64, d.bin_width as f64)
+            (f64::from(d.lo), f64::from(d.hi), f64::from(d.bin_width))
         };
         let bins = (((hi - lo) / w).ceil() as usize).clamp(2, MAX_BINS);
         let width = (hi - lo) / bins as f64;
         let mad_floor = if cfg.mad_floor.is_finite() && cfg.mad_floor > 0.0 {
-            cfg.mad_floor as f64
+            f64::from(cfg.mad_floor)
         } else {
             1e-6
         };
@@ -194,7 +208,7 @@ impl Baseline {
         if self.frozen || !x.is_finite() {
             return false;
         }
-        let t = (x as f64 - self.lo) / self.width;
+        let t = (f64::from(x) - self.lo) / self.width;
         let last = self.counts.len() - 1;
         let b = if t <= 0.0 {
             0
@@ -206,7 +220,7 @@ impl Baseline {
         self.updates += 1;
         if self.total >= self.halve_at {
             let mut total = 0u32;
-            for c in self.counts.iter_mut() {
+            for c in &mut self.counts {
                 *c >>= 1;
                 total += *c;
             }
@@ -229,10 +243,10 @@ impl Baseline {
             return;
         }
         self.median = self.quantile(0.5);
-        let half = self.total as f64 / 2.0;
+        let half = f64::from(self.total) / 2.0;
         let (mut a, mut b) = (0f64, self.width * self.counts.len() as f64);
         for _ in 0..48 {
-            let mid = 0.5 * (a + b);
+            let mid = f64::midpoint(a, b);
             if self.cdf(self.median + mid) - self.cdf(self.median - mid) >= half {
                 b = mid;
             } else {
@@ -250,18 +264,18 @@ impl Baseline {
             return 0.0;
         }
         if t >= n as f64 {
-            return self.total as f64;
+            return f64::from(self.total);
         }
         let b = (t.floor() as usize).min(n - 1);
-        self.prefix[b] as f64 + self.counts[b] as f64 * (t - b as f64)
+        f64::from(self.prefix[b]) + f64::from(self.counts[b]) * (t - b as f64)
     }
 
     /// Interpolated quantile `q` (0 to 1) of the histogram.
     fn quantile(&self, q: f64) -> f64 {
-        let r = q * self.total as f64;
+        let r = q * f64::from(self.total);
         for (b, &c) in self.counts.iter().enumerate() {
-            if c > 0 && self.prefix[b + 1] as f64 >= r {
-                let frac = ((r - self.prefix[b] as f64) / c as f64).clamp(0.0, 1.0);
+            if c > 0 && f64::from(self.prefix[b + 1]) >= r {
+                let frac = ((r - f64::from(self.prefix[b])) / f64::from(c)).clamp(0.0, 1.0);
                 return self.lo + (b as f64 + frac) * self.width;
             }
         }
@@ -280,7 +294,7 @@ impl Baseline {
 
     /// Whether the warm-up is over (deviations are reported).
     pub fn is_warm(&self) -> bool {
-        self.updates >= self.warmup as u64 && self.total > 0
+        self.updates >= u64::from(self.warmup) && self.total > 0
     }
 
     /// Values accepted since construction or [`Baseline::reset`].
@@ -290,13 +304,13 @@ impl Baseline {
 
     /// `x - median`, after the warm-up.
     pub fn diff(&self, x: f32) -> Option<f32> {
-        (self.is_warm() && x.is_finite()).then_some((x as f64 - self.median) as f32)
+        (self.is_warm() && x.is_finite()).then_some((f64::from(x) - self.median) as f32)
     }
 
     /// Robust z of `x`, after the warm-up.
     pub fn z(&self, x: f32) -> Option<f32> {
         let scale = MAD_SCALE * self.mad.max(self.mad_floor);
-        (self.is_warm() && x.is_finite()).then(|| ((x as f64 - self.median) / scale) as f32)
+        (self.is_warm() && x.is_finite()).then(|| ((f64::from(x) - self.median) / scale) as f32)
     }
 
     /// [`Baseline::diff`] or [`Baseline::z`].
