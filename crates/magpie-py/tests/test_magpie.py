@@ -42,15 +42,22 @@ SCORE_KEYS = {
     "peak_at",
     "episodes",
     "confirmed_episodes",
+    "label",
     "reasons",
+    "alerts",
     "crying_s",
     "yelling_s",
     "screaming_s",
     "restricted_s",
+    "low_arousal_s",
+    "low_arousal",
     "seconds_high",
+    "speech_above_pct",
     "end_level",
+    "trajectory",
 }
-BANDS = {"-", "calm", "tense", "distressed", "highly distressed", "acute crisis"}
+BANDS = {"-", "calm / mild", "noticeable", "moderate", "marked", "severe (vocal)"}
+LABELS = BANDS | {"low vocal arousal, not necessarily calm"}
 
 
 def voice(seconds, rate=RATE, f0=140.0):
@@ -108,6 +115,8 @@ def test_call_score_keys():
     score = engine.call_score()
     assert set(score) == SCORE_KEYS
     assert score["band"] in BANDS
+    assert score["label"] in LABELS
+    assert isinstance(score["alerts"], list)
     assert isinstance(score["reasons"], list)
     for r in score["reasons"]:
         assert set(r) == {"text", "t"}

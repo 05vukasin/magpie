@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use magpie::engine::{Engine, Frame};
-use magpie::score::{Band, CallScore};
+use magpie::score::{Alert, Band, CallScore, Trajectory};
 use serde::{Deserialize, Serialize};
 
 use crate::wav::TARGET_RATE;
@@ -282,10 +282,59 @@ pub struct ReasonOut {
     pub t: Option<f64>,
 }
 
+/// A safety alert, for output.
+#[derive(Debug, Clone, Serialize)]
+pub struct AlertOut {
+    /// What it is about: `"scream"`, `"third-party shouting"`, `"cut off after peak"` or
+    /// `"restricted speech"`.
+    pub kind: &'static str,
+    /// Start, seconds.
+    pub t_start: f64,
+    /// End, seconds.
+    pub t_end: f64,
+    /// Confidence, 0 to 1.
+    pub confidence: f64,
+}
+
+impl From<&Alert> for AlertOut {
+    fn from(a: &Alert) -> Self {
+        Self {
+            kind: a.kind.label(),
+            t_start: a.t_start,
+            t_end: a.t_end,
+            confidence: a.confidence,
+        }
+    }
+}
+
+/// Start and end of the leading speaker's speech, for output.
+#[derive(Debug, Clone, Serialize)]
+pub struct TrajectoryOut {
+    /// Mean stress over the first seconds of speech.
+    pub start: f64,
+    /// Mean stress over the last seconds of speech.
+    pub end: f64,
+    /// `end - start`.
+    pub change: f64,
+    /// `"settled"`, `"unchanged"` or `"rose"`.
+    pub direction: &'static str,
+}
+
+impl From<&Trajectory> for TrajectoryOut {
+    fn from(t: &Trajectory) -> Self {
+        Self {
+            start: t.start,
+            end: t.end,
+            change: t.change,
+            direction: t.direction.label(),
+        }
+    }
+}
+
 /// A call score, for output.
 #[derive(Debug, Clone, Serialize)]
 pub struct ScoreOut {
-    /// Severity 0 to 100; absent when nobody spoke.
+    /// Vocal distress level 0 to 100 (not a risk level); absent when nobody spoke.
     pub score: Option<f64>,
     /// Lower end of the range.
     pub lo: f64,
@@ -293,6 +342,8 @@ pub struct ScoreOut {
     pub hi: f64,
     /// Plain-language band (`"-"` when nobody spoke).
     pub band: &'static str,
+    /// The label to show: the band, or "low vocal arousal, not necessarily calm".
+    pub label: &'static str,
     /// The speaker who drives the score.
     pub speaker: Option<u32>,
     /// When the leading episode peaked, seconds.
@@ -303,6 +354,8 @@ pub struct ScoreOut {
     pub confirmed_episodes: usize,
     /// Reasons, most important first.
     pub reasons: Vec<ReasonOut>,
+    /// Safety alerts, by start time.
+    pub alerts: Vec<AlertOut>,
     /// Seconds of crying that set a floor.
     pub crying_s: f64,
     /// Seconds of shouting or yelling that set a floor.
@@ -311,10 +364,18 @@ pub struct ScoreOut {
     pub screaming_s: f64,
     /// Seconds of possibly restricted speech.
     pub restricted_s: f64,
+    /// Seconds of low vocal arousal.
+    pub low_arousal_s: f64,
+    /// Whether low vocal arousal suspended the calm-call rule.
+    pub low_arousal: bool,
     /// Seconds above the high-stress level.
     pub seconds_high: f64,
+    /// Percentage of the leading speaker's speech at or above 50.
+    pub speech_above_pct: Option<f64>,
     /// Level of the leading speaker at the end.
     pub end_level: Option<f64>,
+    /// Start and end of the leading speaker's speech.
+    pub trajectory: Option<TrajectoryOut>,
 }
 
 impl From<&CallScore> for ScoreOut {
@@ -324,6 +385,7 @@ impl From<&CallScore> for ScoreOut {
             lo: c.lo,
             hi: c.hi,
             band: c.band.label(),
+            label: c.label(),
             speaker: c.speaker,
             peak_at: c.peak_at,
             episodes: c.episodes.len(),
@@ -336,12 +398,17 @@ impl From<&CallScore> for ScoreOut {
                     t: r.t,
                 })
                 .collect(),
+            alerts: c.alerts.iter().map(AlertOut::from).collect(),
             crying_s: c.crying_s,
             yelling_s: c.yelling_s,
             screaming_s: c.screaming_s,
             restricted_s: c.restricted_s,
+            low_arousal_s: c.low_arousal_s,
+            low_arousal: c.low_arousal,
             seconds_high: c.seconds_high,
+            speech_above_pct: c.speech_above_pct,
             end_level: c.end_level,
+            trajectory: c.trajectory.as_ref().map(TrajectoryOut::from),
         }
     }
 }
@@ -391,14 +458,18 @@ pub fn frame_row(f: &Frame) -> String {
     )
 }
 
-/// The call score as readable lines: score, range and band, then the reasons.
+/// The call score as readable lines: score, range and label, the reasons, the safety alerts,
+/// then the start and end of the speech and the duration-weighted figures.
 pub fn score_lines(c: &CallScore) -> String {
     let mut out = if c.band == Band::NoSpeech {
         "call score: - (no speech)".to_owned()
     } else {
         format!(
-            "call score: {:.1} [{:.1}-{:.1}] {}",
-            c.score, c.lo, c.hi, c.band
+            "call score: {:.1} [{:.1}-{:.1}] {} (vocal distress, not a risk assessment)",
+            c.score,
+            c.lo,
+            c.hi,
+            c.label()
         )
     };
     for r in &c.reasons {
@@ -407,6 +478,27 @@ pub fn score_lines(c: &CallScore) -> String {
             let _ = write!(out, "{t:7.1} s  ");
         }
         out.push_str(&r.text);
+    }
+    for a in &c.alerts {
+        let _ = write!(
+            out,
+            "\n  alert {:7.1}-{:.1} s  {} (confidence {:.2})",
+            a.t_start, a.t_end, a.kind, a.confidence
+        );
+    }
+    if let Some(t) = &c.trajectory {
+        let _ = write!(
+            out,
+            "\n  start {:.0} -> end {:.0} of the speech: {}",
+            t.start, t.end, t.direction
+        );
+    }
+    if let Some(pct) = c.speech_above_pct {
+        let _ = write!(
+            out,
+            "\n  {pct:.0} % of the speech at or above {:.0}, {:.0} s above {:.0}",
+            c.config.share_level, c.seconds_high, c.config.high
+        );
     }
     out
 }

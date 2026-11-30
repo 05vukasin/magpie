@@ -63,8 +63,11 @@ Each frame is a dict with `t_ms`, `speaker`, `speech`, `stress` (None while the 
 baseline warms up), `band` (`[low, high]`), `arousal`, `cues`, `events` (cry, laugh, shout,
 scream, restricted, each 0 to 1), `restricted_speech` and `fired`. The call score has the keys
 of the `call` object printed by `magpie-cli analyze --json`: `score` (None when nobody spoke),
-`lo`, `hi`, `band`, `speaker`, `peak_at`, `episodes`, `confirmed_episodes`, `reasons`,
-`crying_s`, `yelling_s`, `screaming_s`, `restricted_s`, `seconds_high`, `end_level`.
+`lo`, `hi`, `band`, `label`, `speaker`, `peak_at`, `episodes`, `confirmed_episodes`,
+`reasons`, `alerts`, `crying_s`, `yelling_s`, `screaming_s`, `restricted_s`, `low_arousal_s`,
+`low_arousal`, `seconds_high`, `speech_above_pct`, `end_level`, `trajectory`. The score is a
+vocal distress level, not a risk assessment; the bands are "calm / mild", "noticeable",
+"moderate", "marked" and "severe (vocal)".
 
 Samples can be a one-dimensional numpy array of any float dtype (cast to float32), a list, a
 tuple or an `array.array`. The analysis runs in Rust without the GIL, so other Python threads
