@@ -1,0 +1,39 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+# Distribution name; the import name is `import magpie`.
+name = "magpie-affect"
+description = "Deterministic vocal affect from speech: stress, vocal events and call severity. Rust core, Python API."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.9"
+dynamic = ["version"]
+# No runtime dependencies: numpy arrays are accepted when numpy is installed, never required.
+dependencies = []
+keywords = ["speech", "prosody", "affect", "stress", "emotion", "audio", "signal-processing"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+Repository = "https://github.com/05vukasin/magpie"
+
+[project.optional-dependencies]
+numpy = ["numpy>=1.22"]
+test = ["pytest>=8", "numpy>=1.22"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "magpie._magpie"
+# Only the wheel build links as an extension module; plain cargo builds of the workspace do not.
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

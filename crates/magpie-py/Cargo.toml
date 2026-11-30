@@ -1,0 +1,28 @@
+[package]
+name = "magpie-py"
+description = "Python bindings for magpie (distribution magpie-affect, import name magpie)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+publish = false
+
+[lib]
+name = "_magpie"
+crate-type = ["cdylib", "rlib"]
+# A Rust test harness would have to link libpython; the bindings are tested from Python
+# (tests/test_magpie.py) against the wheel that maturin builds.
+test = false
+doctest = false
+
+[dependencies]
+magpie-affect.workspace = true
+# abi3 (from the workspace entry): one wheel per platform works on every CPython >= 3.9.
+# `extension-module` is switched on by maturin only (pyproject.toml), so a plain
+# `cargo clippy` / `cargo test` of the workspace still links normally.
+pyo3.workspace = true
+
+[lints]
+workspace = true
