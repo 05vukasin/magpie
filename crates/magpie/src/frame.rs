@@ -26,9 +26,19 @@
 //! pre-emphasis inside the frame (Kaldi style: the first sample is multiplied by `1 - coef`,
 //! so a frame never depends on the sample before it) and the window.
 
-use crate::energy::{frame_rms_db, Energy, EnergyConfig, Shimmer};
-use crate::pitch::{hz_to_st, Jitter, Pitch, PitchConfig};
-use crate::spectrum::{Spectrum, SpectrumConfig, CEPS_LEN};
+// DSP code: sample counts, bin indices and lags (all far below 2^23, so exact in f32) are cast
+// to floats, f64 accumulators are narrowed to f32 outputs on purpose, and non-negative, clamped
+// floats are cast back to indices. These casts are the arithmetic, not accidents.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
+use crate::energy::{Energy, EnergyConfig, Shimmer, frame_rms_db};
+use crate::pitch::{Jitter, Pitch, PitchConfig, hz_to_st};
+use crate::spectrum::{CEPS_LEN, Spectrum, SpectrumConfig};
 
 /// Sample rate of the input, in Hz.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -156,8 +166,10 @@ pub fn remove_dc(frame: &mut [f32]) {
     if frame.is_empty() {
         return;
     }
-    let mean = (frame.iter().map(|&v| v as f64).sum::<f64>() / frame.len() as f64) as f32;
-    frame.iter_mut().for_each(|v| *v -= mean);
+    let mean = (frame.iter().map(|&v| f64::from(v)).sum::<f64>() / frame.len() as f64) as f32;
+    for v in frame.iter_mut() {
+        *v -= mean;
+    }
 }
 
 /// Pre-emphasis inside one frame, `y[j] = x[j] - coef * x[j - 1]` and
@@ -287,7 +299,7 @@ impl Analyzer {
         let centre = (span.len() / 2) as u64;
         FrameFeatures {
             index,
-            t_ms: (index * HOP_LEN as u64 + centre) * 1000 / SAMPLE_RATE as u64,
+            t_ms: (index * HOP_LEN as u64 + centre) * 1000 / u64::from(SAMPLE_RATE),
             db: e.db,
             loudness_db: e.loudness_db,
             pause: e.pause,
@@ -349,7 +361,7 @@ impl Prosody {
 
     /// Delay between a sample arriving and the frame centred on it, in ms.
     pub fn latency_ms(&self) -> u64 {
-        (self.framer.frame_len() / 2) as u64 * 1000 / SAMPLE_RATE as u64
+        (self.framer.frame_len() / 2) as u64 * 1000 / u64::from(SAMPLE_RATE)
     }
 
     /// Frames produced so far.

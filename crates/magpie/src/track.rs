@@ -159,13 +159,15 @@ impl Kalman {
         if p.is_nan() {
             return;
         }
-        self.p = p.min(f64::from(f32::MAX)) as f32;
+        self.p = crate::narrow(p.min(f64::from(f32::MAX)));
     }
 
     /// Fold in measurement `z` with weight `w` (usually in `(0, 1]`, the share of speech in the
     /// window; values above 1 trust it more than one plain measurement). The measurement noise
     /// is `r / w`. A NaN or infinite `z`, or a weight that is not finite and positive, is
     /// ignored; so is a weight so small that `r / w` overflows (the limit is no change).
+    // z, w, r, x, k: the textbook Kalman notation
+    #[allow(clippy::many_single_char_names)]
     pub fn update(&mut self, z: f32, w: f32) {
         if !z.is_finite() || !valid_weight(w) {
             return;
@@ -299,12 +301,13 @@ impl<const N: usize> Dirichlet<N> {
         if total.is_nan() || total <= 0.0 || total.is_infinite() {
             return;
         }
+        #[allow(clippy::cast_precision_loss)] // N is a small category count
         let floor = self.cfg.prior * N as f64;
         let new_total = floor + (total - floor) * (-dt / self.cfg.tau).exp();
         if !new_total.is_finite() {
             return;
         }
-        for a in self.alpha.iter_mut() {
+        for a in &mut self.alpha {
             *a = *a / total * new_total;
         }
     }
@@ -318,7 +321,7 @@ impl<const N: usize> Dirichlet<N> {
             return;
         }
         let mut s = 0.0f64;
-        for &v in probs.iter() {
+        for &v in probs {
             if !v.is_finite() || v < 0.0 {
                 return;
             }
@@ -363,7 +366,9 @@ impl<const N: usize> Dirichlet<N> {
         let total = self.total();
         if total.is_nan() || total <= 0.0 {
             // Only reachable with a zero prior; an empty `N` gives an empty array anyway.
-            return [1.0 / N as f64; N];
+            #[allow(clippy::cast_precision_loss)] // N is a small category count
+            let uniform = 1.0 / N as f64;
+            return [uniform; N];
         }
         let mut m = [0.0; N];
         for (o, a) in m.iter_mut().zip(self.alpha.iter()) {
@@ -377,7 +382,7 @@ impl<const N: usize> Dirichlet<N> {
     pub fn std(&self) -> [f64; N] {
         let total = self.total().max(0.0);
         let mut s = self.mean();
-        for o in s.iter_mut() {
+        for o in &mut s {
             *o = (*o * (1.0 - *o) / (total + 1.0)).max(0.0).sqrt();
         }
         s
@@ -466,7 +471,7 @@ impl Beta {
         if !d.is_finite() {
             return;
         }
-        let d = d as f32;
+        let d = crate::narrow(d);
         let prior = [self.cfg.prior_yes, self.cfg.prior_no];
         for (v, p) in self.ab.iter_mut().zip(prior) {
             *v = p + (*v - p) * d;

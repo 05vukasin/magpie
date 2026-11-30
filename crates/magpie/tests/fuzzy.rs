@@ -1,9 +1,13 @@
 //! Fuzzy stress model: the reference tests with the same numbers on the legacy base, the
 //! deviation base on synthetic deviations, and the engine itself.
 
+// Exact comparisons on purpose: the expected numbers are those of the reference
+// implementation, and the port must match them bit for bit.
+#![allow(clippy::float_cmp, clippy::assert_is_empty)]
+
 use magpie::fuzzy::{
-    deviation, legacy, trap, tri, Engine, Expr, Mf, Outcome, Rule, RuleBase, Then, Var, VarDef,
-    GUARD_NAME, HIGH, INF, LOW, MEDIUM, STRESS_TERMS,
+    Engine, Expr, GUARD_NAME, HIGH, INF, LOW, MEDIUM, Mf, Outcome, Rule, RuleBase, STRESS_TERMS,
+    Then, Var, VarDef, deviation, legacy, trap, tri,
 };
 
 /// The calm, discrete centroid of the low stress term alone on the 0..100 grid (step 0.5):
@@ -325,7 +329,7 @@ fn deviation_band_brackets_the_stress() {
     assert!(lo < s && s < hi, "{lo} {s} {hi}");
     assert!((lo - LOW_ONLY).abs() < 1e-3, "{lo}"); // pitch 1 st: usual
     assert!((hi - 50.0).abs() < 1e-3, "{hi}"); // pitch 3 st: medium only
-                                               // the band does not change the point result
+    // the band does not change the point result
     let plain = e.infer(&x.to_array());
     assert_eq!(plain.stress, r.stress);
     assert_eq!(plain.degrees, r.degrees);

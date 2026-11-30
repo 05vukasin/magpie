@@ -22,7 +22,7 @@
 //! the second test applies. A run of candidates becomes a pause once it lasts
 //! [`MIN_PAUSE_MS`] (150 ms); the frames of that first 150 ms then count towards the pause
 //! ratio too, but a frame is flagged `pause` only from that moment on (the detector is
-//! causal). The pause ratio is the time in pauses over all time. the reference implementation used a simpler,
+//! causal). The pause ratio is the time in pauses over all time. The reference implementation used a simpler,
 //! non-streaming rule (frames 35 dB below the loudest frame of the window, no minimum
 //! length), so the numbers are not comparable.
 //!
@@ -34,6 +34,16 @@
 //!
 //! [`Shimmer`] is the local perturbation of the frame RMS over voiced runs (frame-level,
 //! like the jitter of [`crate::pitch`]; comparable within a speaker, not with Praat).
+
+// DSP code: sample counts, bin indices and lags (all far below 2^23, so exact in f32) are cast
+// to floats, f64 accumulators are narrowed to f32 outputs on purpose, and non-negative, clamped
+// floats are cast back to indices. These casts are the arithmetic, not accidents.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
 
 use crate::frame::{HOP_LEN, SAMPLE_RATE};
 pub use crate::pitch::Perturbation;
@@ -91,12 +101,12 @@ impl Default for EnergyConfig {
 
 /// Duration of one hop, ms.
 fn hop_ms() -> f64 {
-    HOP_LEN as f64 * 1000.0 / SAMPLE_RATE as f64
+    HOP_LEN as f64 * 1000.0 / f64::from(SAMPLE_RATE)
 }
 
 /// Milliseconds to a whole number of hops (at least 1).
 fn ms_to_frames(ms: u32) -> u32 {
-    ((ms as f64 / hop_ms()).ceil() as u32).max(1)
+    ((f64::from(ms) / hop_ms()).ceil() as u32).max(1)
 }
 
 /// RMS of a frame and its level `20 log10(rms + 1e-10)` in dBFS.
@@ -104,7 +114,11 @@ pub fn frame_rms_db(frame: &[f32]) -> (f32, f32) {
     if frame.is_empty() {
         return (0.0, -200.0);
     }
-    let ms = frame.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / frame.len() as f64;
+    let ms = frame
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        / frame.len() as f64;
     let rms = ms.sqrt();
     (rms as f32, (20.0 * (rms + 1e-10).log10()) as f32)
 }
@@ -200,7 +214,7 @@ impl PauseDetector {
             self.run = self.run.saturating_add(1);
             if self.run == self.min_frames {
                 self.pauses += 1;
-                self.pause_frames += self.min_frames as u64;
+                self.pause_frames += u64::from(self.min_frames);
             } else if self.run > self.min_frames {
                 self.pause_frames += 1;
             }
@@ -269,9 +283,9 @@ impl Energy {
     /// Energy cues with the given settings.
     pub fn new(cfg: EnergyConfig) -> Self {
         let tau = if cfg.loudness_tau_ms.is_finite() && cfg.loudness_tau_ms > 0.0 {
-            cfg.loudness_tau_ms as f64
+            f64::from(cfg.loudness_tau_ms)
         } else {
-            LOUDNESS_TAU_MS as f64
+            f64::from(LOUDNESS_TAU_MS)
         };
         Self {
             alpha: 1.0 - (-hop_ms() / tau).exp(),
@@ -284,8 +298,8 @@ impl Energy {
     /// The next frame, from its RMS (see [`frame_rms_db`]) and voicing.
     pub fn push(&mut self, rms: f32, voiced: bool) -> EnergyFrame {
         let rms = if rms.is_finite() { rms.max(0.0) } else { 0.0 };
-        let db = (20.0 * (rms as f64 + 1e-10).log10()) as f32;
-        let power = rms as f64 * rms as f64;
+        let db = (20.0 * (f64::from(rms) + 1e-10).log10()) as f32;
+        let power = f64::from(rms) * f64::from(rms);
         let l = match self.loud {
             Some(l) => l + self.alpha * (power - l),
             None => power,
@@ -293,7 +307,7 @@ impl Energy {
         self.loud = Some(l);
         let p = self.pauses.push(db, voiced);
         self.shimmer
-            .push(if voiced { Some(rms as f64) } else { None });
+            .push(if voiced { Some(f64::from(rms)) } else { None });
         EnergyFrame {
             rms,
             db,

@@ -1,6 +1,17 @@
 //! Prosody front end: synthetic signals only, generated here (sines, harmonic series, seeded
 //! noise, silence). No recorded audio.
 
+// Synthetic signal generation: sample indices and counts (all small) are cast to floats and
+// back, f64 phases are narrowed to f32 samples, and determinism is checked with exact
+// comparisons. Single-letter names follow the signal notation.
+#![allow(
+    clippy::float_cmp,
+    clippy::many_single_char_names,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+
 use magpie::baseline::{Baseline, BaselineConfig, SpeakerBaseline};
 use magpie::frame::{FrameConfig, FrameFeatures, Framer, Prosody, ProsodyConfig, SAMPLE_RATE};
 use magpie::pitch::st_to_hz;
@@ -20,9 +31,9 @@ fn harmonic(f0: f64, power: f64, secs: f64) -> Vec<f32> {
     let n = (secs * SR) as usize;
     let mut x: Vec<f64> = vec![0.0; n];
     let mut h = 1;
-    while (h as f64) * f0 < SR / 2.0 {
-        let a = (h as f64).powf(-power);
-        let w = 2.0 * std::f64::consts::PI * f0 * h as f64 / SR;
+    while f64::from(h) * f0 < SR / 2.0 {
+        let a = f64::from(h).powf(-power);
+        let w = 2.0 * std::f64::consts::PI * f0 * f64::from(h) / SR;
         for (i, v) in x.iter_mut().enumerate() {
             *v += a * (w * i as f64).sin();
         }
@@ -43,8 +54,8 @@ fn lcg_uniform(n: usize, amp: f32, seed: u64) -> Vec<f32> {
     (0..n)
         .map(|_| {
             s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             let u = (s >> 40) as f32 / (1u64 << 24) as f32;
             amp * (2.0 * u - 1.0)
         })
@@ -58,7 +69,7 @@ fn run(x: &[f32]) -> Vec<FrameFeatures> {
 fn mean(v: impl Iterator<Item = f32>) -> f64 {
     let (mut s, mut n) = (0f64, 0usize);
     for x in v {
-        s += x as f64;
+        s += f64::from(x);
         n += 1;
     }
     s / n.max(1) as f64
@@ -73,7 +84,7 @@ fn sine_f0_within_two_percent() {
             assert!(f.voiced, "{hz} Hz frame {} unvoiced: {f:?}", f.index);
             assert!(f.voicing_p > 0.9, "{hz} Hz voicing_p {}", f.voicing_p);
             let st = f.f0_st.expect("voiced frames carry f0");
-            let est = st_to_hz(st) as f64;
+            let est = f64::from(st_to_hz(st));
             assert!(
                 (est - hz).abs() / hz < 0.02,
                 "{hz} Hz estimated {est} Hz at frame {}",
@@ -134,7 +145,7 @@ fn speech_like_bursts_are_not_pauses_but_gaps_are() {
     let mut x = Vec::new();
     for _ in 0..2 {
         x.extend_from_slice(&tone);
-        x.extend(std::iter::repeat(0.0f32).take(6400));
+        x.extend(std::iter::repeat_n(0.0f32, 6400));
     }
     let mut p = Prosody::new(ProsodyConfig::default());
     let frames = p.push_vec(&x);
@@ -242,7 +253,7 @@ fn framer_counts_and_contents() {
 fn fft_of_a_bin_centred_sine_peaks_at_its_bin() {
     let mut fft = Fft::new(1024);
     let x: Vec<f32> = (0..1024)
-        .map(|i| (2.0 * std::f64::consts::PI * 64.0 * i as f64 / 1024.0).cos() as f32)
+        .map(|i| (2.0 * std::f64::consts::PI * 64.0 * f64::from(i) / 1024.0).cos() as f32)
         .collect();
     fft.forward_real(&x);
     let mut p = vec![0f32; 513];

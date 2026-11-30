@@ -1,16 +1,38 @@
 name: ci
+
 on:
-  pull_request:
   push:
     branches: [main]
+    # docs and notes don't need a build
+    paths-ignore: ["**.md", "docs/**", "research/**", "LICENSE"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**", "research/**", "LICENSE"]
+
+# Free-tier friendly: a newer push cancels the older run of the same branch.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  rust:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # toolchain version comes from rust-toolchain.toml (rustup installs it on first cargo call)
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # only main writes the cache; PRs reuse it without adding entries
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
+  deny:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - uses: EmbarkStudios/cargo-deny-action@v2

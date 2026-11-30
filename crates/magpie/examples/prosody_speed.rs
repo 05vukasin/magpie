@@ -1,6 +1,10 @@
 //! Speed of the prosody front end on 60 s of synthetic voiced audio with noise.
 //!
 //! `cargo run --release -p magpie-affect --example prosody_speed`
+
+// Synthetic signal generation and timing: small sample indices and counts are cast to floats.
+#![allow(clippy::cast_precision_loss)]
+
 use magpie::frame::{Prosody, ProsodyConfig};
 use std::time::Instant;
 

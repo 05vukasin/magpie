@@ -1,0 +1,1 @@
+doc-valid-idents = ["YIN", "CPPS", "HNR", "FFT", "DFT", "eGeMAPS", "GeMAPS", "Kalman", "Dirichlet", "ONNX", "WAV", "MFCC", "LTAS", "DC", "RMS", "MAD", "..",]

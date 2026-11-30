@@ -1,0 +1,12 @@
+# cargo-deny (`make deny`, and the deny job in CI). magpie is Apache-2.0 and must stay usable
+# commercially: only permissive licences are allowed anywhere in the dependency tree.
+[licenses]
+allow = ["Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT", "BSD-2-Clause", "BSD-3-Clause",
+         "ISC", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+
+[advisories]
+yanked = "deny"

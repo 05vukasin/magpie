@@ -125,6 +125,9 @@ pub const fn tri(a: f32, b: f32, c: f32) -> Mf {
 
 impl Mf {
     /// Degree of membership of `x`, 0 to 1 (NaN for a NaN `x` on a trapezoid).
+    // a, b, c, d are the trapezoid corners of the usual notation; the exact float equality
+    // detects a shoulder (a == b or c == d) as written in the rule base, not a computed value.
+    #[allow(clippy::many_single_char_names, clippy::float_cmp)]
     pub fn eval(&self, x: f64) -> f64 {
         match *self {
             Mf::Zero => 0.0,
@@ -509,7 +512,7 @@ impl Outcome {
         if self.n_fired < MAX_FIRED {
             self.fired[self.n_fired] = Fired {
                 name,
-                strength: round3(strength) as f32,
+                strength: crate::narrow(round3(strength)),
             };
             self.n_fired += 1;
         }
@@ -537,6 +540,7 @@ pub struct Engine<'a> {
 }
 
 /// Grid point `i`, as `numpy.linspace(0, 100, 201)` gives it (exact: the step is 0.5).
+#[allow(clippy::cast_precision_loss)] // i < 201, exact in f64
 fn grid(i: usize) -> f64 {
     i as f64 * 0.5
 }
@@ -602,7 +606,10 @@ impl<'a> Engine<'a> {
             let c = constrained.min(1.0);
             let low = act[0].min(1.0 - c);
             let medium = act[1].max(floor * c);
-            if (low != act[0] || medium != act[1]) && c > fired_min {
+            // exact comparison on purpose: did the guard change a degree at all?
+            #[allow(clippy::float_cmp)]
+            let changed = low != act[0] || medium != act[1];
+            if changed && c > fired_min {
                 out.push(GUARD_NAME, c);
             }
             act[0] = low;
@@ -610,11 +617,11 @@ impl<'a> Engine<'a> {
             any_stress = true;
         }
         out.degrees = Degrees {
-            low: act[0] as f32,
-            medium: act[1] as f32,
-            high: act[2] as f32,
+            low: crate::narrow(act[0]),
+            medium: crate::narrow(act[1]),
+            high: crate::narrow(act[2]),
         };
-        out.constrained = constrained as f32;
+        out.constrained = crate::narrow(constrained);
         let max_act = act[0].max(act[1]).max(act[2]);
         if !any_stress || max_act == 0.0 {
             return out;
@@ -631,7 +638,7 @@ impl<'a> Engine<'a> {
         }
         let den = np_sum(&agg);
         if den > 0.0 {
-            let s = (np_sum(&moment) / den) as f32;
+            let s = crate::narrow(np_sum(&moment) / den);
             out.stress = Some(s);
             out.lo = Some(s);
             out.hi = Some(s);
@@ -650,16 +657,13 @@ impl<'a> Engine<'a> {
         let k = self.config.band_sigma;
         let hi = self.infer(&self.shifted(inputs, sd, k)).stress;
         let lo = self.infer(&self.shifted(inputs, sd, -k)).stress;
-        match out.stress {
-            Some(s) => {
-                let (a, b) = (lo.unwrap_or(s), hi.unwrap_or(s));
-                out.lo = Some(s.min(a).min(b));
-                out.hi = Some(s.max(a).max(b));
-            }
-            None => {
-                out.lo = lo;
-                out.hi = hi;
-            }
+        if let Some(s) = out.stress {
+            let (a, b) = (lo.unwrap_or(s), hi.unwrap_or(s));
+            out.lo = Some(s.min(a).min(b));
+            out.hi = Some(s.max(a).max(b));
+        } else {
+            out.lo = lo;
+            out.hi = hi;
         }
         out
     }
@@ -678,12 +682,11 @@ impl<'a> Engine<'a> {
             if def.direction == 0 {
                 continue;
             }
-            if let (Some(v), Some(s)) = (x[i], sd.get(i).copied().flatten()) {
-                if !s.is_nan() {
-                    let moved =
-                        f64::from(v) + f64::from(k) * f64::from(def.direction) * f64::from(s);
-                    x[i] = Some(moved as f32);
-                }
+            if let (Some(v), Some(s)) = (x[i], sd.get(i).copied().flatten())
+                && !s.is_nan()
+            {
+                let moved = f64::from(v) + f64::from(k) * f64::from(def.direction) * f64::from(s);
+                x[i] = Some(crate::narrow(moved));
             }
         }
         x

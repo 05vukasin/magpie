@@ -10,7 +10,7 @@
 //!
 //! The range is [`FMIN_HZ`] to [`FMAX_HZ`] (60 to 600 Hz): low male voices down to 60 Hz and
 //! raised, shouted or child voices up to 600 Hz (screams above that are left to the event
-//! detectors). the reference implementation used 70 to 450 Hz. A lag range of 26 to 267 samples and the
+//! detectors). The reference implementation used 70 to 450 Hz. A lag range of 26 to 267 samples and the
 //! 512-sample window make the pitch frame `512 + 267 + 1 = 780` samples (48.75 ms).
 //!
 //! On phone audio the fundamental itself is attenuated below 300 Hz, but the harmonics keep
@@ -22,7 +22,7 @@
 //! about 1 for noise); the voicing probability is `1 - aperiodicity`, clamped to 0..1. A frame
 //! is voiced when its aperiodicity is at most [`MAX_APERIODICITY`], its lag is a true interior
 //! minimum (not the edge of the range), its f0 lies inside the range and its level is at least
-//! [`MIN_DB`]. the reference implementation used a normalised autocorrelation above 0.5 at the YIN period;
+//! [`MIN_DB`]. The reference implementation used a normalised autocorrelation above 0.5 at the YIN period;
 //! `cmnd` is close to `1 - autocorrelation`, so 0.35 is a slightly stricter version of it.
 //!
 //! # Jitter
@@ -31,6 +31,16 @@
 //! over the mean period, as Praat's "jitter (local)") over voiced runs. Here a period is the
 //! frame-level YIN period every 10 ms, not each glottal cycle, so it also contains slow
 //! intonation; it is a frame-level proxy, comparable within a speaker, not with Praat values.
+
+// DSP code: sample counts, bin indices and lags (all far below 2^23, so exact in f32) are cast
+// to floats, f64 accumulators are narrowed to f32 outputs on purpose, and non-negative, clamped
+// floats are cast back to indices. These casts are the arithmetic, not accidents.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
 
 use crate::frame::SAMPLE_RATE;
 
@@ -179,10 +189,9 @@ impl Perturbation {
 /// summation order is fixed, so the result is deterministic).
 fn sq_diff_sum(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 8];
-    let ca = a.chunks_exact(8);
-    let cb = b.chunks_exact(8);
-    let (ra, rb) = (ca.remainder(), cb.remainder());
-    for (x, y) in ca.zip(cb) {
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    for (x, y) in ca.iter().zip(cb) {
         for i in 0..8 {
             let d = x[i] - y[i];
             acc[i] += d * d;
@@ -199,6 +208,8 @@ fn sq_diff_sum(a: &[f32], b: &[f32]) -> f32 {
 /// One YIN estimate: (lag in samples with parabolic refinement, aperiodicity, whether the
 /// lag is an interior local minimum). `frame` must hold `win + max_tau + 1` samples and the
 /// scratch slices `max_tau + 1` values; otherwise `None`.
+// d, n, k, a, b, c follow the YIN paper and the parabola-fit notation
+#[allow(clippy::many_single_char_names)]
 pub fn yin(
     frame: &[f32],
     win: usize,
@@ -223,9 +234,9 @@ pub fn yin(
     cmnd[0] = 1.0;
     let mut acc = 0f64;
     for tau in 1..=max_tau {
-        acc += d[tau] as f64;
+        acc += f64::from(d[tau]);
         cmnd[tau] = if acc > 0.0 {
-            (d[tau] as f64 * tau as f64 / acc) as f32
+            (f64::from(d[tau]) * tau as f64 / acc) as f32
         } else {
             1.0
         };
@@ -241,18 +252,15 @@ pub fn yin(
             break;
         }
     }
-    let k = match pick {
-        Some(k) => k,
-        None => {
-            let mut best = 0;
-            for (i, &y) in ys.iter().enumerate() {
-                if y < ys[best] {
-                    best = i;
-                }
+    let k = pick.unwrap_or_else(|| {
+        let mut best = 0;
+        for (i, &y) in ys.iter().enumerate() {
+            if y < ys[best] {
+                best = i;
             }
-            best
         }
-    };
+        best
+    });
     let interior = k > 0 && k + 1 < n;
     let mut shift = 0f32;
     let mut ap = ys[k];
@@ -326,8 +334,11 @@ impl Pitch {
     /// (frames below the minimum level are not analysed), and updates the jitter.
     pub fn analyze(&mut self, frame: &[f32], db: f32) -> PitchFrame {
         let out = self.estimate(frame, db);
-        self.jitter
-            .push(out.f0_hz.map(|f| 1.0 / f as f64).filter(|p| p.is_finite()));
+        self.jitter.push(
+            out.f0_hz
+                .map(|f| 1.0 / f64::from(f))
+                .filter(|p| p.is_finite()),
+        );
         out
     }
 

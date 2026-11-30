@@ -1,8 +1,16 @@
 //! Trackers: the reference tests with the same numbers, plus edge cases (long silence, weight
 //! zero, determinism, invalid input).
 
+// Exact comparisons on purpose (reference numbers, determinism); short single-letter names
+// follow the tracker notation; step counts are small, so the casts are exact.
+#![allow(
+    clippy::float_cmp,
+    clippy::many_single_char_names,
+    clippy::cast_precision_loss
+)]
+
 use magpie::track::{Beta, BetaConfig, Dirichlet, DirichletConfig, Kalman, KalmanConfig};
-use magpie::{EmotionTracker, EMOTION_LABELS};
+use magpie::{EMOTION_LABELS, EmotionTracker};
 
 fn kalman(q: f32, r: f32) -> Kalman {
     Kalman::new(KalmanConfig { q, r })
@@ -254,7 +262,7 @@ fn run_all() -> (Kalman, EmotionTracker, Beta) {
         let z = lcg(&mut s);
         let w = lcg(&mut s);
         let mut p = [0.0f32; 9];
-        for v in p.iter_mut() {
+        for v in &mut p {
             *v = lcg(&mut s);
         }
         // every fourth window is silent
