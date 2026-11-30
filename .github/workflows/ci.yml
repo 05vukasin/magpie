@@ -33,7 +33,7 @@ jobs:
         run: cargo test --workspace
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.9"
+          python-version: "3.12"
       - name: Build wheel and run Python tests
         run: |
           python -m pip install maturin pytest numpy
