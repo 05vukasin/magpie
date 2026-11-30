@@ -1,11 +1,13 @@
 //! The library behind `magpie-cli`: a WAV reader ([`wav`]), the code that feeds a call to the
-//! engine with known speaker turns ([`run`]) and the evaluation harness metrics ([`eval`]).
+//! engine with known speaker turns ([`run`]), the evaluation harness metrics ([`eval`]) and a
+//! simulated telephone channel for it ([`phone`]).
 //! The binary is a thin layer over these modules, so all of it can be tested.
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "calib")]
 pub mod calib;
 pub mod eval;
+pub mod phone;
 pub mod run;
 pub mod wav;
 

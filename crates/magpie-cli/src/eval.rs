@@ -15,6 +15,9 @@
 //! - **vocal events**: onsets of cry, shout and scream detections against labelled turns;
 //! - **cost**: seconds of audio, wall time of the engine work and milliseconds per second of
 //!   audio.
+//!
+//! With `--phone <profile>` every call's audio first goes through the simulated telephone
+//! channel of [`crate::phone`]; the report records the profile and the table names it.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -27,6 +30,7 @@ use magpie::events::EventScores;
 use magpie::score::{CallScore, Reading, Step, call_score};
 use serde::{Deserialize, Serialize};
 
+use crate::phone::{PhoneProfile, PhoneRecord};
 use crate::run::{ScoreOut, Segment, SpeakerKey, assign_ids, drive};
 use crate::wav::Audio;
 
@@ -743,6 +747,12 @@ pub fn table_header() -> String {
     )
 }
 
+/// The header of the results table of a run through `phone`: a line naming the simulated
+/// channel, then [`table_header`].
+pub fn table_header_for(phone: &PhoneProfile) -> String {
+    format!("channel: {}\n{}", phone.describe(), table_header())
+}
+
 fn hit_cell(hit: Option<bool>) -> &'static str {
     match hit {
         Some(true) => "yes",
@@ -816,6 +826,8 @@ pub struct Skipped {
 /// Everything the harness measured, as written by `--json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct EvalReport {
+    /// The simulated telephone channel the audio went through before the engine.
+    pub phone: PhoneRecord,
     /// Per-call results, in label name order.
     pub calls: Vec<CallReport>,
     /// Labels that were skipped.

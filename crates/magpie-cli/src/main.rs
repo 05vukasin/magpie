@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use magpie::engine::{Engine, EngineConfig};
 use magpie_cli::eval::{self, EvalReport, Resolution, Skipped};
+use magpie_cli::phone::PhoneProfile;
 use magpie_cli::run::{self, FrameOut, ScoreOut};
 use magpie_cli::wav;
 
@@ -32,6 +33,10 @@ enum Cmd {
         /// Print one JSON object per frame and a last line with the call score.
         #[arg(long)]
         json: bool,
+        /// Simulate a telephone channel first: none, narrowband, g711, agc or phone, optionally
+        /// with noise, for example `phone,noise=20,pink` (see docs/evaluation.md).
+        #[arg(long, value_name = "PROFILE", default_value = "none")]
+        phone: PhoneProfile,
     },
     /// Run the evaluation harness on labelled calls with the labelled speaker turns.
     Eval {
@@ -50,6 +55,10 @@ enum Cmd {
         /// Also write every result as JSON to this file.
         #[arg(long, value_name = "OUT_JSON")]
         json: Option<PathBuf>,
+        /// Simulate a telephone channel first: none, narrowband, g711, agc or phone, optionally
+        /// with noise, for example `phone,noise=20,pink` (see docs/evaluation.md).
+        #[arg(long, value_name = "PROFILE", default_value = "none")]
+        phone: PhoneProfile,
     },
     /// Calibration on clean acted data (built with the `calib` feature).
     #[cfg(feature = "calib")]
@@ -65,19 +74,22 @@ fn main() -> ExitCode {
             file,
             speaker_turns,
             json,
-        } => analyze(&file, speaker_turns.as_deref(), json),
+            phone,
+        } => analyze(&file, speaker_turns.as_deref(), json, &phone),
         Cmd::Eval {
             labels,
             audio,
             wav_cache,
             decode,
             json,
+            phone,
         } => run_eval(
             &labels,
             &audio,
             wav_cache.as_deref(),
             decode,
             json.as_deref(),
+            &phone,
         ),
         #[cfg(feature = "calib")]
         Cmd::Calib { cmd } => magpie_cli::calib::run(cmd),
@@ -91,8 +103,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn analyze(file: &Path, turns: Option<&Path>, json: bool) -> Result<(), String> {
+fn analyze(
+    file: &Path,
+    turns: Option<&Path>,
+    json: bool,
+    phone: &PhoneProfile,
+) -> Result<(), String> {
     let audio = wav::read_wav(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let audio = phone.apply_audio(audio);
     let segments = match turns {
         Some(p) => {
             let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -157,12 +175,13 @@ fn run_eval(
     wav_cache: Option<&Path>,
     decode: bool,
     json: Option<&Path>,
+    phone: &PhoneProfile,
 ) -> Result<(), String> {
     let files =
         eval::label_files(labels).map_err(|e| format!("cannot list {}: {e}", labels.display()))?;
     let mut calls = Vec::new();
     let mut skipped = Vec::new();
-    println!("{}", eval::table_header());
+    println!("{}", eval::table_header_for(phone));
     for (name, path) in files {
         let attempt = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read the label: {e}"))
@@ -171,6 +190,7 @@ fn run_eval(
                 let wav_path = audio_for(audio_dir, wav_cache, decode, &name)?;
                 let audio =
                     wav::read_wav(&wav_path).map_err(|e| format!("{}: {e}", wav_path.display()))?;
+                let audio = phone.apply_audio(audio);
                 Ok(eval::evaluate_call(&name, &label, &audio, &wav_path))
             });
         match attempt {
@@ -188,6 +208,7 @@ fn run_eval(
     println!("{}", eval::total_rows(&total));
     if let Some(out) = json {
         let report = EvalReport {
+            phone: phone.record(),
             calls,
             skipped,
             total,
