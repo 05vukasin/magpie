@@ -18,6 +18,31 @@ All notable changes to magpie are listed here. The format follows
 
 ### Added
 
+- **Streaming engine** (`engine`): `Engine::push(speaker, samples, t_ms, on_frame)` runs, per
+  speaker, the prosody front end and the envelope modulation analysis on the same samples,
+  joins their hops by index, runs the vocal event detectors with both, tracks the speaking
+  rate, learns the speaker's baselines (frozen while stress is high or an event is active),
+  applies the deviation rules every step (100 ms by default), tracks stress and arousal with
+  Kalman filters and builds the call score. `Frame` carries stress, band, arousal, the cue
+  deviations (`Cues`, now with `rate_dev_z` and `syllable_hz`), event scores and fired rules.
+  The articulation rate is compared in log with a per-speaker rate baseline and feeds
+  `rate_dev_z`, so the rate rules (D7, D10, D12, D13, D15) can fire. Output independent of
+  chunk size, deterministic, no allocation per 10 ms frame, about 115 KB per speaker.
+- **Command line** (`magpie-cli`): `analyze` runs the engine on one WAV file (16-bit PCM or
+  32-bit float, 16 or 8 kHz, optional speaker turns, text or JSON lines); `eval` runs the
+  evaluation harness on labelled calls with oracle speaker turns.
+- **Vocal events** (`events`): per-frame detectors for shouting, screaming and possibly
+  restricted speech (whisper, hushed voice) relative to the speaker's baseline, with
+  persistence; `EventDetector::push_with` also takes the envelope modulation features of the
+  same hop for the crying, laughing and screaming cues.
+- **Envelope modulation** (`modulation`): `ModulationAnalyzer` emits one `ModFeatures` per
+  10 ms hop, aligned with the prosody front end: roughness (30 to 150 Hz envelope modulation,
+  f0 beating excluded when f0 is given), syllabic rate, strength and regularity (2 to 8 Hz),
+  breathing rate and strength (0.3 to 1.5 Hz) and loud bursts over 4 s. No allocation after
+  construction.
+- **Speaking rate** (`rate`): `RateTracker` counts syllable nuclei (voiced peaks of the
+  smoothed frame level with 2 dB dips, after de Jong and Wempe 2009) and reports speech rate,
+  articulation rate and pause statistics over a 4 s window. No allocation after construction.
 - **Prosody front end** (#3): a streaming framer (output independent of how the samples are
   chunked), YIN pitch with voicing and frame-level jitter, frame level, short-term loudness,
   shimmer and causal pause detection, phone-band spectral shape (tilt, alpha ratio,
