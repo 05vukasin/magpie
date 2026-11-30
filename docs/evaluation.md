@@ -2,9 +2,16 @@
 
 ## Status
 
-**Accuracy has not been measured yet.** The evaluation harness is the next piece of work;
-until it exists, magpie publishes no accuracy numbers, and the thresholds of the default
-(`deviation`) rule base are first guesses taken from the notes in `research/`.
+**Accuracy on real calls has not been measured yet.** What exists is a calibration on clean
+acted speech ([calibration](calibration.md)): synthetic one-speaker calls built from CREMA-D
+and Emo-DB 2.0 (both licensed for commercial use), with speakers split into FIT and held-out
+sets. On the held-out CREMA-D actors the turn stress correlates with the acted intensity at a
+mean per-speaker Spearman of 0.37 and separates calm from strong turns at an AUC of 0.73
+(0.33 and 0.71 with the first-guess thresholds). Acted intensity is not distress, so these
+numbers say the rules move the right way on acted speech, nothing more. A logistic-regression
+baseline on the same inputs is reported next to the rules in every calibration run. Most
+thresholds of the default (`deviation`) rule base are still first guesses taken from the notes
+in `research/`.
 
 What the tests do establish today:
 
@@ -19,8 +26,10 @@ That is correctness of the code, not accuracy on real speech.
 
 ## Plan
 
-The harness (`magpie-cli eval`, see `eval/README.md`) will run magpie on labelled recordings
-and report, per cue and per corpus:
+The harness (`magpie-cli eval`, see `eval/README.md`) runs magpie on labelled recordings
+(separation of calm and strong turns, call score against the expected score, event onsets,
+speed); `magpie-cli calib` adds the ordinal, AUC and false-alarm metrics of
+[calibration](calibration.md). Still to come, per cue and per corpus:
 
 - agreement with the labels (for example concordance correlation for arousal, F1 for vocal
   events and for episodes);

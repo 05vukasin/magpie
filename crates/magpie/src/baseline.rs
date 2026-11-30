@@ -65,6 +65,80 @@ pub const MAD_SCALE: f64 = 1.4826;
 /// Most bins a histogram may have.
 pub const MAX_BINS: usize = 8192;
 
+/// Population prior of a speaker's usual pitch in neutral speech, for the cold start (see
+/// [`PITCH_PRIOR_FEMALE`] and [`PITCH_PRIOR_MALE`]). All values are semitones re 100 Hz, as
+/// [`crate::frame::FrameFeatures::f0_st`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PitchPrior {
+    /// Speakers the prior was measured on.
+    pub speakers: u32,
+    /// Median over speakers of each speaker's median f0.
+    pub median_st: f32,
+    /// Median absolute deviation of the speaker medians around [`PitchPrior::median_st`]:
+    /// how far a typical speaker's usual pitch sits from the population's.
+    pub between_mad_st: f32,
+    /// 10th percentile of the speaker medians.
+    pub p10_st: f32,
+    /// 90th percentile of the speaker medians.
+    pub p90_st: f32,
+    /// Median over speakers of the within-speaker MAD of f0 (a usual spread).
+    pub within_mad_st: f32,
+    /// Median over speakers of the within-speaker f0 range, 90th minus 10th percentile.
+    pub range_st: f32,
+}
+
+impl PitchPrior {
+    /// Robust z of a speaker's median f0 against the population of speaker medians,
+    /// `(median - median_st) / (1.4826 * between_mad_st)`. A speaker whose first second sits
+    /// at z of 2 or more is unusually high for the population: possibly raised already.
+    pub fn z(&self, speaker_median_st: f32) -> f32 {
+        let sigma = (MAD_SCALE * f64::from(self.between_mad_st)) as f32;
+        (speaker_median_st - self.median_st) / sigma.max(f32::EPSILON)
+    }
+
+    /// The nearer of the two priors to an observed median f0 (the engine is not told the
+    /// speaker's sex). The boundary is midway between the two population medians, about 147 Hz.
+    pub fn nearest(speaker_median_st: f32) -> &'static PitchPrior {
+        let mid = f32::midpoint(PITCH_PRIOR_FEMALE.median_st, PITCH_PRIOR_MALE.median_st);
+        if speaker_median_st >= mid {
+            &PITCH_PRIOR_FEMALE
+        } else {
+            &PITCH_PRIOR_MALE
+        }
+    }
+}
+
+/// Pitch prior of adult female speakers in neutral speech: median 10.8 st (186 Hz).
+///
+/// Measured by `magpie-cli calib priors` (magpie's own pitch tracker, voiced 10 ms frames of
+/// every neutral clip) on the FIT speakers of two acted corpora that allow commercial use:
+/// CREMA-D (Cao et al. 2014, `ODbL` 1.0 / `DbCL` 1.0; 28 female FIT actors) and Berlin Emo-DB 2.0
+/// (Burkhardt et al. 2005, CC BY 4.0; 4 female FIT speakers), 32 speakers in all. Per speaker:
+/// median, MAD and 90th minus 10th percentile of f0; then across speakers: the median of the
+/// medians, their MAD and percentiles, and the median of the spreads. Read-speech studio
+/// recordings: the phone band and real callers may shift these by a semitone or so.
+pub const PITCH_PRIOR_FEMALE: PitchPrior = PitchPrior {
+    speakers: 32,
+    median_st: 10.79,
+    between_mad_st: 1.17,
+    p10_st: 8.51,
+    p90_st: 13.50,
+    within_mad_st: 1.83,
+    range_st: 8.90,
+};
+
+/// Pitch prior of adult male speakers in neutral speech: median 2.5 st (116 Hz). Measured as
+/// [`PITCH_PRIOR_FEMALE`] on 39 male FIT speakers (36 CREMA-D, 3 Emo-DB).
+pub const PITCH_PRIOR_MALE: PitchPrior = PitchPrior {
+    speakers: 39,
+    median_st: 2.50,
+    between_mad_st: 1.33,
+    p10_st: 0.37,
+    p90_st: 6.57,
+    within_mad_st: 1.57,
+    range_st: 7.45,
+};
+
 /// Range, resolution and policy of one baseline.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BaselineConfig {
@@ -562,6 +636,20 @@ impl SpeakerBaseline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pitch_priors_are_ordered_and_pick_the_nearer_register() {
+        for p in [PITCH_PRIOR_FEMALE, PITCH_PRIOR_MALE] {
+            assert!(p.p10_st < p.median_st && p.median_st < p.p90_st);
+            assert!(p.between_mad_st > 0.0 && p.within_mad_st > 0.0 && p.range_st > 0.0);
+            assert!(p.z(p.median_st).abs() < 1e-6);
+            assert!(p.z(p.p90_st) > 1.0);
+        }
+        const { assert!(PITCH_PRIOR_FEMALE.median_st - PITCH_PRIOR_MALE.median_st > 6.0) };
+        // 220 Hz (13.65 st) is female register, 110 Hz (1.65 st) male
+        assert_eq!(PitchPrior::nearest(13.65), &PITCH_PRIOR_FEMALE);
+        assert_eq!(PitchPrior::nearest(1.65), &PITCH_PRIOR_MALE);
+    }
 
     #[test]
     fn std_error_needs_warmth_and_shrinks_with_evidence() {

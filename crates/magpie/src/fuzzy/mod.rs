@@ -64,6 +64,48 @@ mod rules;
 
 pub use rules::{deviation, legacy};
 
+/// Recording of the inputs of every [`Engine::infer_band`] call on this thread, for the
+/// calibration tooling (`magpie-cli calib`), which replays the rules offline on the inputs the
+/// streaming engine produced. Compiled only with the `calib-trace` feature and off until
+/// [`trace::start`] is called, so a normal build carries no trace code at all.
+#[cfg(feature = "calib-trace")]
+pub mod trace {
+    use super::MAX_VARS;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static ON: Cell<bool> = const { Cell::new(false) };
+        static BUF: RefCell<Vec<[Option<f32>; MAX_VARS]>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Starts recording on this thread (and drops anything recorded before).
+    pub fn start() {
+        BUF.with(|b| b.borrow_mut().clear());
+        ON.with(|on| on.set(true));
+    }
+
+    /// Stops recording on this thread and drops what was recorded.
+    pub fn stop() {
+        ON.with(|on| on.set(false));
+        BUF.with(|b| b.borrow_mut().clear());
+    }
+
+    /// Takes the inputs recorded since the last call (oldest first).
+    pub fn take() -> Vec<[Option<f32>; MAX_VARS]> {
+        BUF.with(|b| std::mem::take(&mut *b.borrow_mut()))
+    }
+
+    pub(super) fn record(inputs: &[Option<f32>]) {
+        if ON.with(Cell::get) {
+            let mut row = [None; MAX_VARS];
+            for (slot, v) in row.iter_mut().zip(inputs) {
+                *slot = *v;
+            }
+            BUF.with(|b| b.borrow_mut().push(row));
+        }
+    }
+}
+
 use std::fmt::{self, Write as _};
 
 /// Stands for infinity in the shoulders of a membership (as in the reference: `1e9`).
@@ -653,6 +695,8 @@ impl<'a> Engine<'a> {
     /// `lo`. When there is a stress, the band is the smallest and largest of the three results;
     /// without one, `lo` and `hi` are the shifted results as they are.
     pub fn infer_band(&self, inputs: &[Option<f32>], sd: &[Option<f32>]) -> Outcome {
+        #[cfg(feature = "calib-trace")]
+        trace::record(inputs);
         let mut out = self.infer(inputs);
         let k = self.config.band_sigma;
         let hi = self.infer(&self.shifted(inputs, sd, k)).stress;
