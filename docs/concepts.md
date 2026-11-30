@@ -33,8 +33,10 @@ about withdrawn speech; a usual rate together with a usual pitch supports a calm
 Every step (100 ms by default) the frames are summarised (median pitch, mean level and
 spectral balance, pitch range over 2 s, pause share over 3 s, the articulation rate, the
 syllabic modulation of the level), compared with the speaker's baselines and handed to the
-fuzzy rules. Nothing is read before the baselines are warm (about 10 s of voiced speech), and
-the baselines stop learning while stress is high or a vocal event is active.
+fuzzy rules. The engine reads from a cold start of 1 s of voiced speech per speaker; until
+the baselines have about 10 s behind them, the standard error of their medians widens the
+uncertainty band. The baselines stop learning raised speech while stress is high or a vocal
+event is active.
 
 ## Trackers
 

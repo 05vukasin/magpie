@@ -38,12 +38,15 @@
 //!
 //! # Screaming (first, conservative version)
 //!
-//! Per frame: very high pitch (more than +12 st over the baseline when warm, or above about
-//! 450 Hz absolute at any time), held for 100 ms so that frames where pitch tracking breaks
-//! down still count; AND irregular phonation (voicing barely periodic, CPPS collapsed relative
-//! to the baseline, or a jump of flatness or high-band share over their running means); AND not
-//! quiet relative to the baseline. Persistence is short (screams are short) but present, so a
-//! click does not fire it. Misses are preferred to false alarms.
+//! Per frame: very high pitch on this frame's own f0: more than +12 st over the baseline
+//! once the f0 baseline reports, or above about 450 Hz absolute only while there is no
+//! baseline yet (no paper gives an absolute scream f0, research/screaming.md, and raised
+//! female speech reaches it); AND irregular phonation (voicing barely periodic, CPPS
+//! collapsed relative to the baseline, a jump of flatness or high-band share over their
+//! running means, or roughness) on
+//! a frame that still carries some periodic energy (an unvoiced consonant is not a loss of
+//! periodicity while phonating); AND not quiet relative to the baseline. Misses are preferred
+//! to false alarms.
 //!
 //! **Roughness** (30 to 150 Hz envelope modulation, Arnal et al. 2015), when [`ModFeatures`]
 //! are given: broadband noise already reads about 0.4, so the cue is the rise of
@@ -100,7 +103,10 @@
 //!
 //! Shouting and screaming: each frame score goes through an attack/release smoother; the
 //! reported value cannot exceed 0.5 until the smoothed value has stayed above 0.5 for the hold
-//! time (300 ms for shouting, 150 ms for screaming). Laughing and crying use the bout and
+//! time (300 ms for shouting, 150 ms for screaming). A scream also needs its frame score above
+//! [`EventConfig::scream_enter`] (0.65) for [`EventConfig::scream_enter_ms`] (300 ms) of the
+//! last 500 ms (research/screaming.md), since the hold counts the smoothed value, whose
+//! release carries a single spike above 0.5 for about 200 ms. Laughing and crying use the bout and
 //! window rules above; inside an event their score is `0.5 + 0.5 * smoothed` (at least 0.55).
 
 use crate::baseline::SpeakerBaseline;
@@ -119,6 +125,10 @@ const SPECTRUM_MEAN_MS: f32 = 5000.0;
 const SPECTRUM_MEAN_READY: u32 = 100;
 /// Frame scores below this count as "no event" when updating the running means.
 const QUIET_CORE: f32 = 0.2;
+/// Frames in the scream persistence window (500 ms, research/screaming.md).
+const SCREAM_WINDOW: usize = 50;
+/// [`SCREAM_WINDOW`] as a `u32`.
+const SCREAM_WINDOW_U32: u32 = 50;
 /// Frames in the crying window (3 s).
 const CRY_WINDOW: usize = 300;
 /// [`CRY_WINDOW`] as a `u32`.
@@ -237,14 +247,17 @@ pub struct EventConfig {
     pub scream_abs_lo_st: f32,
     /// Scream: absolute f0 where the membership reaches 1 (about 500 Hz; 0.5 at 450 Hz).
     pub scream_abs_hi_st: f32,
-    /// Scream: how long high-pitch evidence is carried over frames without f0.
-    pub scream_pitch_hold_ms: f32,
     /// Scream smoother attack time constant.
     pub scream_attack_ms: f32,
     /// Scream smoother release time constant.
     pub scream_release_ms: f32,
     /// Scream: time above 0.5 before the reported score may exceed 0.5.
     pub scream_hold_ms: f32,
+    /// Scream: frame scores above this count towards the persistence window.
+    pub scream_enter: f32,
+    /// Scream: time above [`EventConfig::scream_enter`] within the last 500 ms before the
+    /// reported score may exceed 0.5 (research/screaming.md: 300 ms above 0.65 within 500 ms).
+    pub scream_enter_ms: f32,
     /// Scream: rise of the roughness (0 to 1) over the speaker's running level, membership 0.
     pub scream_rough_lo: f32,
     /// Scream: rise of the roughness where the membership reaches 1.
@@ -340,10 +353,11 @@ impl EventConfig {
         scream_rel_hi_st: 14.0,
         scream_abs_lo_st: 24.0,
         scream_abs_hi_st: 28.0,
-        scream_pitch_hold_ms: 100.0,
         scream_attack_ms: 50.0,
         scream_release_ms: 300.0,
         scream_hold_ms: 150.0,
+        scream_enter: 0.65,
+        scream_enter_ms: 300.0,
         scream_rough_lo: 0.1,
         scream_rough_hi: 0.25,
         laugh_hz_lo: 3.5,
@@ -697,14 +711,17 @@ pub struct EventDetector {
     cfg: EventConfig,
     shout: Persist,
     scream: Persist,
+    /// Whether each frame of the last 500 ms scored above the scream entry level.
+    scream_ring: [bool; SCREAM_WINDOW],
+    scream_pos: usize,
+    scream_above: u32,
+    scream_enter_frames: u32,
     /// Whisper-like frame memberships of the last 3 s, quantized to 0..=255.
     restricted_ring: [u8; RESTRICTED_WINDOW],
     restricted_pos: usize,
     restricted_sum: u32,
     restricted_hold: u32,
     /// High-pitch evidence carried over frames without f0.
-    scream_pitch: f32,
-    scream_pitch_step: f32,
     mean_k: f32,
     hf_mean: RunningMean,
     flat_mean: RunningMean,
@@ -750,12 +767,14 @@ impl EventDetector {
                 cfg.scream_release_ms,
                 cfg.scream_hold_ms,
             ),
+            scream_ring: [false; SCREAM_WINDOW],
+            scream_pos: 0,
+            scream_above: 0,
+            scream_enter_frames: frames(cfg.scream_enter_ms).min(SCREAM_WINDOW_U32),
             restricted_ring: [0; RESTRICTED_WINDOW],
             restricted_pos: 0,
             restricted_sum: 0,
             restricted_hold: frames(cfg.restricted_hold_ms).min(RESTRICTED_WINDOW_U32 - 1),
-            scream_pitch: 0.0,
-            scream_pitch_step: crate::narrow(1.0 / f64::from(frames(cfg.scream_pitch_hold_ms))),
             mean_k: coef(SPECTRUM_MEAN_MS),
             hf_mean: RunningMean::default(),
             flat_mean: RunningMean::default(),
@@ -837,7 +856,7 @@ impl EventDetector {
             cry,
             laugh,
             shout: self.shout.step(shout_core),
-            scream: self.scream.step(scream_core),
+            scream: self.scream_score(scream_core),
             restricted: self.restricted_score(restricted_frame),
         }
     }
@@ -939,19 +958,41 @@ impl EventDetector {
         crate::narrow(score.clamp(0.0, 1.0))
     }
 
+    /// Scream persistence: the smoothed, held score, which may pass 0.5 only while the frame
+    /// score has been above [`EventConfig::scream_enter`] for [`EventConfig::scream_enter_ms`]
+    /// of the last 500 ms. The hold alone let one spike through: it counts the smoothed value,
+    /// whose release keeps it above 0.5 for about 200 ms after a single frame at 1.
+    fn scream_score(&mut self, raw: f32) -> f32 {
+        let high = raw.is_finite() && raw > self.cfg.scream_enter;
+        let old = std::mem::replace(&mut self.scream_ring[self.scream_pos], high);
+        self.scream_above = self.scream_above - u32::from(old) + u32::from(high);
+        self.scream_pos = (self.scream_pos + 1) % SCREAM_WINDOW;
+        let v = self.scream.step(raw);
+        if self.scream_above >= self.scream_enter_frames {
+            v
+        } else {
+            v.min(0.5)
+        }
+    }
+
     /// Frame score of screaming (before persistence).
     fn scream_frame(&mut self, f: &FrameFeatures, base: &SpeakerBaseline, cues: ScreamCues) -> f32 {
         let cfg = self.cfg;
-        let mut now = 0.0f32;
-        if let Some(st) = f.f0_st {
-            now = ramp_up(st, cfg.scream_abs_lo_st, cfg.scream_abs_hi_st);
-            // `diff` is `None` until the f0 baseline (the warm-up anchor) is warm.
-            if let Some(d) = base.f0_st.diff(st) {
-                now = now.max(ramp_up(d, cfg.scream_rel_lo_st, cfg.scream_rel_hi_st));
-            }
+        // Pitch evidence comes from this frame's own f0 only. Carrying it over frames without
+        // f0 (a 100 ms hold, or a median over the last 300 ms) let the high pitch of one word
+        // meet the periodicity loss of the next consonant or breath, and doubled the false
+        // alarms on ordinary raised speech.
+        let mut pitch = 0.0f32;
+        if let Some(st) = f.f0_st.filter(|st| st.is_finite() && !f.pause) {
+            // Relative to the speaker once the f0 baseline reports (research/screaming.md:
+            // more than an octave over the baseline). No paper gives an absolute scream f0,
+            // and a raised female voice reaches 400 to 500 Hz, so the absolute path only
+            // stands in while there is no baseline yet. `diff` is `None` until then.
+            pitch = match base.f0_st.diff(st) {
+                Some(d) => ramp_up(d, cfg.scream_rel_lo_st, cfg.scream_rel_hi_st),
+                None => ramp_up(st, cfg.scream_abs_lo_st, cfg.scream_abs_hi_st),
+            };
         }
-        self.scream_pitch = now.max(self.scream_pitch - self.scream_pitch_step).max(0.0);
-        let pitch = if f.pause { 0.0 } else { self.scream_pitch };
 
         let barely_periodic = ramp_down(f.voicing_p, 0.65, 0.8);
         let cpps_low = cues.cpps_z.map_or(0.0, |z| ramp_down(z, -3.0, -1.5));
@@ -965,10 +1006,23 @@ impl EventDetector {
             0.0
         } else {
             let (lo, hi) = (cfg.scream_rough_lo, cfg.scream_rough_hi);
-            let rise = cues.rough_rise.map_or(0.0, |d| ramp_up(d, lo, hi));
-            rise.min(ramp_up(f.voicing_p, 0.3, 0.5))
+            cues.rough_rise.map_or(0.0, |d| ramp_up(d, lo, hi))
         };
-        let irregular = barely_periodic.max(cpps_low).max(jump).max(rough);
+        // Every form of irregular phonation needs the same frame to still carry some periodic
+        // energy (the gate of the roughness cue): an unvoiced consonant or a breath between
+        // words is not periodic at all, which is not a loss of periodicity while phonating.
+        // Without this gate the high pitch held over the last 100 ms met the flatness jump or
+        // the low voicing of the next consonant and fired on ordinary raised speech.
+        let phonating = if f.pause {
+            0.0
+        } else {
+            ramp_up(f.voicing_p, 0.3, 0.5)
+        };
+        let irregular = barely_periodic
+            .max(cpps_low)
+            .max(jump)
+            .max(rough)
+            .min(phonating);
 
         let loud = if f.pause || !f.db.is_finite() || f.db <= cfg.restricted_floor_db {
             0.0
@@ -982,7 +1036,7 @@ impl EventDetector {
         self.reasons[10].1 = irregular;
         self.reasons[11].1 = loud;
         self.reasons[12].1 = raw;
-        self.reasons[R_SCREAM_ROUGH].1 = rough;
+        self.reasons[R_SCREAM_ROUGH].1 = rough.min(phonating);
         raw
     }
 

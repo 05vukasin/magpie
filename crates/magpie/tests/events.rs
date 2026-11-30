@@ -265,14 +265,71 @@ fn voiced_speech_releases_restricted() {
 }
 
 #[test]
-fn scream_burst_of_400_ms_is_detected() {
+fn scream_burst_of_500_ms_is_detected() {
     let b = warm_baseline();
     let (mut d, mut k) = primed(&b);
-    let out = run(&mut d, &b, &mut k, 40, screamed);
+    let out = run(&mut d, &b, &mut k, 50, screamed);
     let peak = max_of(&out, |s| s.scream);
     assert!(peak > 0.5, "scream {peak}");
-    // The hold: no value above 0.5 in the first 150 ms.
-    assert!(out.iter().take(15).all(|s| s.scream <= 0.5));
+    // Persistence: 300 ms of high frame scores before anything passes 0.5.
+    assert!(out.iter().take(29).all(|s| s.scream <= 0.5));
+}
+
+#[test]
+fn scream_needs_persistence_not_a_spike() {
+    let b = warm_baseline();
+    let (mut d, mut k) = primed(&b);
+    // 200 ms of scream-like frames between normal voice: shorter than the 300 ms needed
+    run(&mut d, &b, &mut k, 100, normal);
+    let out = run(&mut d, &b, &mut k, 20, screamed);
+    let tail = run(&mut d, &b, &mut k, 100, normal);
+    let peak = max_of(&out, |s| s.scream).max(max_of(&tail, |s| s.scream));
+    assert!(peak <= 0.5, "scream {peak}");
+}
+
+#[test]
+fn harmonic_jump_of_the_f0_tracker_is_not_a_scream() {
+    // the tracker jumps to the third harmonic (+19 st) for 80 ms out of every 200 ms, with a
+    // barely periodic voice: each jump is shorter than the 300 ms a scream needs
+    fn jumpy(k: u64) -> FrameFeatures {
+        let jump = k % 20 < 8;
+        FrameFeatures {
+            f0_st: Some(if jump { F0 + 19.0 } else { F0 }),
+            voicing_p: 0.66,
+            ..normal(k)
+        }
+    }
+    let b = warm_baseline();
+    let (mut d, mut k) = primed(&b);
+    let out = run(&mut d, &b, &mut k, 300, jumpy);
+    assert!(max_of(&out, |s| s.scream) <= 0.5);
+}
+
+#[test]
+fn unvoiced_frames_after_high_pitch_are_not_irregular_phonation() {
+    // raised (not screamed) pitch alternating with unvoiced, flat, noisy consonants
+    fn speech(k: u64) -> FrameFeatures {
+        if k % 10 < 6 {
+            FrameFeatures {
+                f0_st: Some(F0 + 13.0),
+                ..normal(k)
+            }
+        } else {
+            FrameFeatures {
+                voiced: false,
+                voicing_p: 0.1,
+                f0_st: None,
+                cpps: None,
+                flatness: 0.5,
+                hf_ratio: 0.5,
+                ..normal(k)
+            }
+        }
+    }
+    let b = warm_baseline();
+    let (mut d, mut k) = primed(&b);
+    let out = run(&mut d, &b, &mut k, 300, speech);
+    assert!(max_of(&out, |s| s.scream) <= 0.5);
 }
 
 #[test]

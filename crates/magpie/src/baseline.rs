@@ -45,8 +45,19 @@
 
 use crate::frame::FrameFeatures;
 
-/// Values a baseline needs before it reports deviations (10 s of voiced 10 ms frames).
+/// Values a baseline needs before it is stable (10 s of voiced 10 ms frames, Arantes et al.).
 pub const WARMUP: u32 = 1000;
+/// Values a cold-start baseline needs before it reports deviations: 1 s of voiced 10 ms
+/// frames, the least voiced speech that may carry a reading (research/arousal-stress.md:
+/// "unknown when voiced speech in the last 3 s is under 1 s"). Until [`WARMUP`] its
+/// [`Baseline::std_error`] is large and must widen any band built on it.
+pub const COLD_START: u32 = 100;
+/// Seconds over which successive values of a cue are correlated: `n_eff` is two per second of
+/// values (research/arousal-stress.md, after a 0.5 s decorrelation of f0).
+pub const DECORRELATION_S: f64 = 0.5;
+/// Standard error of a sample median over that of a mean for normal data, `sqrt(pi / 2)`
+/// (research/arousal-stress.md: `SE_med = 1.253 * sigma / sqrt(n_eff)`).
+pub const MEDIAN_SE: f64 = 1.253_314_137_315_500_3;
 /// Total count at which all counts are halved.
 pub const HALVE_AT: u32 = 30_000;
 /// Scale from MAD to a standard deviation for normal data.
@@ -356,6 +367,29 @@ impl Baseline {
         (self.is_warm() && x.is_finite()).then(|| ((f64::from(x) - self.median) / scale) as f32)
     }
 
+    /// Standard error of the median, in the cue's unit, once warm:
+    /// `MEDIAN_SE * 1.4826 * max(MAD, mad_floor) / sqrt(n_eff)` with `n_eff` two per second of
+    /// the values held ([`DECORRELATION_S`]); `values_per_s` is how many values one second of
+    /// signal gives (100 for 10 ms frames). It shrinks as evidence grows; a band built on
+    /// [`Baseline::diff`] should be widened by it.
+    pub fn std_error(&self, values_per_s: f32) -> Option<f32> {
+        let rate = f64::from(values_per_s);
+        if !(self.is_warm() && rate.is_finite() && rate > 0.0) {
+            return None;
+        }
+        let n_eff = (f64::from(self.total) / rate / DECORRELATION_S).max(1.0);
+        let sigma = MAD_SCALE * self.mad.max(self.mad_floor);
+        Some((MEDIAN_SE * sigma / n_eff.sqrt()) as f32)
+    }
+
+    /// [`Baseline::std_error`] in units of the robust z (the same for every cue):
+    /// `MEDIAN_SE / sqrt(n_eff)`.
+    pub fn z_std_error(&self, values_per_s: f32) -> Option<f32> {
+        let se = self.std_error(values_per_s)?;
+        let sigma = MAD_SCALE * self.mad.max(self.mad_floor);
+        Some((f64::from(se) / sigma) as f32)
+    }
+
     /// [`Baseline::diff`] or [`Baseline::z`].
     pub fn deviation(&self, x: f32, kind: Deviation) -> Option<f32> {
         match kind {
@@ -522,5 +556,35 @@ impl SpeakerBaseline {
             &mut self.tilt,
             &mut self.cpps,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn std_error_needs_warmth_and_shrinks_with_evidence() {
+        let mut b = Baseline::new(BaselineConfig {
+            warmup: COLD_START,
+            ..BaselineConfig::SEMITONES
+        });
+        for k in 0..99u16 {
+            b.push(f32::from(k % 5));
+        }
+        assert_eq!(b.std_error(100.0), None);
+        b.push(2.0);
+        let early = b.std_error(100.0).expect("warm after the cold start");
+        for k in 0..900u16 {
+            b.push(f32::from(k % 5));
+        }
+        let late = b.std_error(100.0).expect("warm");
+        // ten times the values: the error shrinks by sqrt(10)
+        assert!((early / late - 10f32.sqrt()).abs() < 0.05, "{early} {late}");
+        // 1 s of values gives n_eff = 2: SE = 1.2533 * 1.4826 * max(MAD, 1) / sqrt(2)
+        let sigma = (MAD_SCALE * f64::from(b.mad().unwrap_or(0.0)).max(1.0)) as f32;
+        let z = b.z_std_error(100.0).expect("warm");
+        assert!((z - late / sigma).abs() < 1e-5);
+        assert_eq!(b.std_error(0.0), None);
     }
 }
