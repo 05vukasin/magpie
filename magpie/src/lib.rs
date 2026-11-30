@@ -9,9 +9,21 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod baseline;
+pub mod energy;
+pub mod frame;
+pub mod fuzzy;
+pub mod pitch;
 pub mod score;
+pub mod spectrum;
+pub mod track;
 
+pub use fuzzy::{Engine as FuzzyEngine, Outcome as FuzzyOutcome};
 pub use score::{call_score, Band, CallScore, Config, Reading, ScoreBuilder, Step, VocalEvents};
+pub use track::{
+    Beta, BetaConfig, Dirichlet, DirichletConfig, EmotionTracker, Kalman, KalmanConfig,
+    EMOTION_LABELS,
+};
 
 /// The library version, from Cargo.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
