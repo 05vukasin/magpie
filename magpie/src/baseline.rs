@@ -246,7 +246,7 @@ impl Baseline {
     fn cdf(&self, x: f64) -> f64 {
         let n = self.counts.len();
         let t = (x - self.lo) / self.width;
-        if !(t > 0.0) {
+        if t.is_nan() || t <= 0.0 {
             return 0.0;
         }
         if t >= n as f64 {
@@ -290,7 +290,7 @@ impl Baseline {
 
     /// `x - median`, after the warm-up.
     pub fn diff(&self, x: f32) -> Option<f32> {
-        (self.is_warm() && x.is_finite()).then(|| (x as f64 - self.median) as f32)
+        (self.is_warm() && x.is_finite()).then_some((x as f64 - self.median) as f32)
     }
 
     /// Robust z of `x`, after the warm-up.

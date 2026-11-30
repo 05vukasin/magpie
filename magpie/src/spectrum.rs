@@ -454,10 +454,10 @@ impl Spectrum {
 
         // Log spectrum, out-of-band bins set to the in-band mean, mirrored to a full period.
         let (lo, hi) = (self.bins.lo, self.bins.hi);
-        let mut sum = 0f64;
-        for k in lo..=hi {
-            sum += 10.0 * (self.power[k] as f64 + EPS).log10();
-        }
+        let sum: f64 = self.power[lo..=hi]
+            .iter()
+            .map(|&p| 10.0 * (p as f64 + EPS).log10())
+            .sum();
         let mean = (sum / (hi - lo + 1) as f64) as f32;
         let half = NFFT / 2;
         for k in 0..=half {
@@ -501,10 +501,10 @@ impl Spectrum {
         let (mut peak_q, mut peak_v) = (self.q_lo as f64, f64::NEG_INFINITY);
         for q in self.q_lo..=self.q_hi {
             let i = q - first;
-            let mut s = 0f64;
-            for j in (i - self.half_q)..=(i + self.half_q) {
-                s += self.avg[j] as f64;
-            }
+            let s: f64 = self.avg[(i - self.half_q)..=(i + self.half_q)]
+                .iter()
+                .map(|&v| v as f64)
+                .sum();
             let v = s / m as f64;
             let x = q as f64;
             sx += x;
@@ -518,7 +518,7 @@ impl Spectrum {
             }
         }
         let den = n * sxx - sx * sx;
-        if !(den.abs() > 0.0) || !peak_v.is_finite() {
+        if den.is_nan() || den == 0.0 || !peak_v.is_finite() {
             return 0.0;
         }
         let slope = (n * sxy - sx * sy) / den;

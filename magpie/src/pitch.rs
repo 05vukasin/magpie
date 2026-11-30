@@ -332,7 +332,7 @@ impl Pitch {
     }
 
     fn estimate(&mut self, frame: &[f32], db: f32) -> PitchFrame {
-        if !(db >= self.min_db) {
+        if db.is_nan() || db < self.min_db {
             return PitchFrame::UNVOICED;
         }
         let Some((tau, ap, interior)) = yin(

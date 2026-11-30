@@ -194,7 +194,7 @@ impl PauseDetector {
         }
         let floor = self.floor();
         let candidate =
-            db < self.silence || (!voiced && floor.map_or(false, |f| db < f + self.margin));
+            db < self.silence || (!voiced && floor.is_some_and(|f| db < f + self.margin));
         self.frames += 1;
         if candidate {
             self.run = self.run.saturating_add(1);
