@@ -71,14 +71,8 @@ fn samples_from(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
 
 /// Little-endian `f32` values from raw bytes (a trailing partial value is ignored).
 fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| {
-            let mut b = [0u8; 4];
-            b.copy_from_slice(c);
-            f32::from_le_bytes(b)
-        })
-        .collect()
+    let (chunks, _) = bytes.as_chunks::<4>();
+    chunks.iter().map(|&b| f32::from_le_bytes(b)).collect()
 }
 
 /// Doubles the sample rate by linear interpolation: every input sample is kept and a midpoint
