@@ -91,7 +91,7 @@ impl Biquad {
         let (s, c) = w.sin_cos();
         let alpha = s / (2.0 * q);
         let b = if high {
-            [(1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0]
+            [f64::midpoint(1.0, c), -(1.0 + c), f64::midpoint(1.0, c)]
         } else {
             [(1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0]
         };
