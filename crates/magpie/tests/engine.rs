@@ -5,6 +5,7 @@
 // back, and f64 phases are narrowed to f32 samples. Single-letter names follow the signal
 // notation, and paired results are named a/b.
 #![allow(
+    clippy::assert_is_empty,
     clippy::many_single_char_names,
     clippy::similar_names,
     clippy::cast_precision_loss,
