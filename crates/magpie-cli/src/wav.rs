@@ -205,7 +205,7 @@ pub fn upsample_2x(x: &[f32]) -> Vec<f32> {
     for (i, &v) in x.iter().enumerate() {
         out.push(v);
         let next = x.get(i + 1).copied().unwrap_or(v);
-        out.push(0.5 * (v + next));
+        out.push(f32::midpoint(v, next));
     }
     out
 }

@@ -100,7 +100,7 @@ fn upsample_keeps_samples_and_inserts_midpoints() {
         upsample_2x(&[0.0, 1.0, 0.0]),
         vec![0.0, 0.5, 1.0, 0.5, 0.0, 0.0]
     );
-    assert!(upsample_2x(&[]).is_empty());
+    assert_eq!(upsample_2x(&[]), Vec::<f32>::new());
 }
 
 #[test]

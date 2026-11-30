@@ -315,7 +315,7 @@ impl RunningMean {
     }
 
     /// `x - mean` once enough frames have been seen.
-    fn rise(&self, x: f32) -> Option<f32> {
+    fn rise(self, x: f32) -> Option<f32> {
         (self.count >= SPECTRUM_MEAN_READY && x.is_finite()).then_some(x - self.mean)
     }
 }
@@ -486,12 +486,12 @@ impl EventDetector {
         self.restricted_sum = self.restricted_sum - u32::from(old) + u32::from(q);
         self.restricted_pos = (self.restricted_pos + 1) % RESTRICTED_WINDOW;
         let held = f64::from(self.restricted_sum) / 255.0;
-        let hold = f64::from(self.restricted_hold);
+        let hold_frames = f64::from(self.restricted_hold);
         let window = f64::from(RESTRICTED_WINDOW_U32);
-        let score = if held <= hold {
-            0.5 * held / hold
+        let score = if held <= hold_frames {
+            0.5 * held / hold_frames
         } else {
-            0.5 + 0.5 * (held - hold) / (window - hold)
+            0.5 + 0.5 * (held - hold_frames) / (window - hold_frames)
         };
         crate::narrow(score.clamp(0.0, 1.0))
     }

@@ -103,7 +103,7 @@ fn sample_indices_are_clamped() {
     assert_eq!(sample_index(f64::NAN, 100), 0);
     assert_eq!(sample_index(0.001, 100), 16);
     assert_eq!(sample_index(10.0, 100), 100);
-    let call = whole_call(&[0.0; 8_000]);
+    let call = whole_call(&vec![0.0; 8_000]);
     assert_eq!(call.len(), 1);
     assert_eq!(call[0].end_s, 0.5);
 }
