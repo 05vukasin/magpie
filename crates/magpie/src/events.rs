@@ -374,6 +374,19 @@ impl EventDetector {
     /// Feed one 10 ms frame of this speaker; `baseline` is this speaker's running baseline
     /// (deviations are only meaningful once it is warm). Returns the current scores.
     pub fn push(&mut self, frame: &FrameFeatures, baseline: &SpeakerBaseline) -> EventScores {
+        self.push_with(frame, None, baseline)
+    }
+
+    /// Like [`EventDetector::push`], with the envelope modulation features of the same hop
+    /// (same `index`) when available: roughness for screaming, syllabic rhythm for laughing,
+    /// breathing rhythm and bursts for crying. Without them those detectors stay at 0.
+    pub fn push_with(
+        &mut self,
+        frame: &FrameFeatures,
+        modf: Option<&crate::modulation::ModFeatures>,
+        baseline: &SpeakerBaseline,
+    ) -> EventScores {
+        let _ = modf; // INTERFACE STUB (round 6): used by the crying, laughing and scream work
         let warm = baseline.is_warm();
         let level = baseline.db.diff(frame.db);
         let cpps_z = frame.cpps.and_then(|c| baseline.cpps.z(c));
