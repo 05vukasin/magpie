@@ -41,9 +41,11 @@
 //!
 //! # FFT
 //!
-//! [`Fft`] is a small iterative radix-2 complex FFT with precomputed twiddles; real input
-//! goes in with a zero imaginary part (simple rather than fastest: two 1024-point transforms
-//! per frame cost a few microseconds).
+//! [`Fft`] is a small iterative radix-2 complex FFT with tabulated bit reversal and per-stage
+//! twiddles (the first three stages fused, eight points at a time); real input goes in with a
+//! zero imaginary part. Every butterfly is the textbook one, so the result is the same, bit
+//! for bit, as the plain loop. The three 1024-point transforms of a frame (spectrum, then
+//! log spectrum and cepstrum for CPPS) cost about 3 us each on a server core.
 
 // DSP code: sample counts, bin indices and lags (all far below 2^23, so exact in f32) are cast
 // to floats, f64 accumulators are narrowed to f32 outputs on purpose, and non-negative, clamped
@@ -137,12 +139,20 @@ impl Default for SpectrumConfig {
 
 /// Iterative radix-2 complex FFT of a fixed power-of-two size. Allocates only in
 /// [`Fft::new`].
+///
+/// The bit-reversal permutation and the twiddles of every stage are tabulated once, the
+/// twiddles of a stage stored contiguously so the butterflies of one block run over
+/// contiguous slices (vectorisable). Every butterfly computes exactly the expressions of the
+/// textbook loop in the same order, so the result is bit for bit the same.
 #[derive(Debug, Clone)]
 pub struct Fft {
     n: usize,
-    bits: u32,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
+    /// `rev[i]`: the bit-reversed index of `i`.
+    rev: Vec<u32>,
+    /// Twiddles of the stage with half-length `h` at `h - 1 .. 2h - 1`: `cos(2 pi j / 2h)`.
+    tw_re: Vec<f32>,
+    /// Same layout: `-sin(2 pi j / 2h)`.
+    tw_im: Vec<f32>,
     re: Vec<f32>,
     im: Vec<f32>,
 }
@@ -154,11 +164,26 @@ impl Fft {
         let bits = n.trailing_zeros();
         let half = n / 2;
         let step = 2.0 * std::f64::consts::PI / n as f64;
+        let cos: Vec<f32> = (0..half).map(|k| (step * k as f64).cos() as f32).collect();
+        let sin: Vec<f32> = (0..half).map(|k| (step * k as f64).sin() as f32).collect();
+        let shift = 32 - bits;
+        let rev = (0..n).map(|i| (i as u32).reverse_bits() >> shift).collect();
+        let mut tw_re = Vec::with_capacity(n - 1);
+        let mut tw_im = Vec::with_capacity(n - 1);
+        let mut h = 1;
+        while h < n {
+            let stride = n / (2 * h);
+            for j in 0..h {
+                tw_re.push(cos[j * stride]);
+                tw_im.push(-sin[j * stride]);
+            }
+            h <<= 1;
+        }
         Self {
             n,
-            bits,
-            cos: (0..half).map(|k| (step * k as f64).cos() as f32).collect(),
-            sin: (0..half).map(|k| (step * k as f64).sin() as f32).collect(),
+            rev,
+            tw_re,
+            tw_im,
             re: vec![0.0; n],
             im: vec![0.0; n],
         }
@@ -172,44 +197,66 @@ impl Fft {
     /// Forward transform of real `input` (zero padded or truncated to the size); the result is
     /// in [`Fft::re`] and [`Fft::im`].
     pub fn forward_real(&mut self, input: &[f32]) {
-        let m = input.len().min(self.n);
-        self.re[..m].copy_from_slice(&input[..m]);
-        self.re[m..].iter_mut().for_each(|v| *v = 0.0);
+        // Loading in bit-reversed order is the copy, zero padding and swap pass of the
+        // textbook loop in one go (the imaginary part is all zero).
+        let input = &input[..input.len().min(self.n)];
+        for (slot, &j) in self.re.iter_mut().zip(&self.rev) {
+            *slot = input.get(j as usize).copied().unwrap_or(0.0);
+        }
         self.im.iter_mut().for_each(|v| *v = 0.0);
         self.run();
     }
 
     fn run(&mut self) {
         let n = self.n;
-        let shift = 32 - self.bits;
-        for i in 0..n {
-            let j = ((i as u32).reverse_bits() >> shift) as usize;
-            if j > i {
-                self.re.swap(i, j);
-                self.im.swap(i, j);
-            }
-        }
-        let mut len = 2;
-        while len <= n {
-            let half = len / 2;
-            let stride = n / len;
-            let mut start = 0;
-            while start < n {
-                for j in 0..half {
-                    let wr = self.cos[j * stride];
-                    let wi = -self.sin[j * stride];
-                    let a = start + j;
-                    let b = a + half;
-                    let tr = self.re[b] * wr - self.im[b] * wi;
-                    let ti = self.re[b] * wi + self.im[b] * wr;
-                    self.re[b] = self.re[a] - tr;
-                    self.im[b] = self.im[a] - ti;
-                    self.re[a] += tr;
-                    self.im[a] += ti;
+        let mut half = 1;
+        if n >= 8 {
+            // The first three stages fused, eight points at a time in registers.
+            let w: [[f32; 2]; 7] = std::array::from_fn(|k| [self.tw_re[k], self.tw_im[k]]);
+            let blocks = self.re.as_chunks_mut::<8>().0.iter_mut();
+            for (re, im) in blocks.zip(self.im.as_chunks_mut::<8>().0) {
+                let (mut r, mut i) = (*re, *im);
+                for a in [0, 2, 4, 6] {
+                    butterfly(&mut r, &mut i, a, a + 1, w[0]);
                 }
-                start += len;
+                for base in [0, 4] {
+                    butterfly(&mut r, &mut i, base, base + 2, w[1]);
+                    butterfly(&mut r, &mut i, base + 1, base + 3, w[2]);
+                }
+                for j in 0..4 {
+                    butterfly(&mut r, &mut i, j, j + 4, w[3 + j]);
+                }
+                *re = r;
+                *im = i;
             }
-            len <<= 1;
+            half = 8;
+        }
+        while half < n {
+            let len = 2 * half;
+            let tw_re = &self.tw_re[half - 1..len - 1];
+            let tw_im = &self.tw_im[half - 1..len - 1];
+            let blocks = self
+                .re
+                .chunks_exact_mut(len)
+                .zip(self.im.chunks_exact_mut(len));
+            for (re, im) in blocks {
+                let (re_a, re_b) = re.split_at_mut(half);
+                let (im_a, im_b) = im.split_at_mut(half);
+                let lanes = re_a
+                    .iter_mut()
+                    .zip(re_b.iter_mut())
+                    .zip(im_a.iter_mut().zip(im_b.iter_mut()))
+                    .zip(tw_re.iter().zip(tw_im));
+                for (((ra, rb), (ia, ib)), (&wr, &wi)) in lanes {
+                    let tr = *rb * wr - *ib * wi;
+                    let ti = *rb * wi + *ib * wr;
+                    *rb = *ra - tr;
+                    *ib = *ia - ti;
+                    *ra += tr;
+                    *ia += ti;
+                }
+            }
+            half = len;
         }
     }
 
@@ -229,6 +276,19 @@ impl Fft {
             *o = self.re[k] * self.re[k] + self.im[k] * self.im[k];
         }
     }
+}
+
+/// One radix-2 butterfly on points `a` and `b` with twiddle `w = [cos, -sin]`, the same
+/// expressions as the main loop of [`Fft::run`].
+#[inline]
+fn butterfly(re: &mut [f32; 8], im: &mut [f32; 8], a: usize, b: usize, w: [f32; 2]) {
+    let [wr, wi] = w;
+    let tr = re[b] * wr - im[b] * wi;
+    let ti = re[b] * wi + im[b] * wr;
+    re[b] = re[a] - tr;
+    im[b] = im[a] - ti;
+    re[a] += tr;
+    im[a] += ti;
 }
 
 /// The spectral-shape cues of one frame (see the module documentation).
@@ -359,7 +419,7 @@ fn band_features(p: &[f32], b: Bins, rolloff: f64) -> SpectralFeatures {
 }
 
 /// Streaming spectral analysis: shape cues of 25 ms frames and CPPS of 40 ms frames.
-/// Allocates only in [`Spectrum::new`] (about 30 KB with the defaults).
+/// Allocates only in [`Spectrum::new`] (about 42 KB with the defaults).
 #[derive(Debug, Clone)]
 pub struct Spectrum {
     pre_emphasis: f32,
@@ -467,16 +527,19 @@ impl Spectrum {
         self.fft.power_into(&mut self.power);
 
         // Log spectrum, out-of-band bins set to the in-band mean, mirrored to a full period.
+        // (each in-band level is computed once: summed in f64 for the mean, stored in f32)
         let (lo, hi) = (self.bins.lo, self.bins.hi);
-        let sum: f64 = self.power[lo..=hi]
-            .iter()
-            .map(|&p| 10.0 * (f64::from(p) + EPS).log10())
-            .sum();
+        let mut sum = 0f64;
+        for (out, &p) in self.logspec[lo..=hi].iter_mut().zip(&self.power[lo..=hi]) {
+            let level = 10.0 * (f64::from(p) + EPS).log10();
+            sum += level;
+            *out = level as f32;
+        }
         let mean = (sum / (hi - lo + 1) as f64) as f32;
         let half = NFFT / 2;
         for k in 0..=half {
             let l = if k >= lo && k <= hi {
-                (10.0 * (f64::from(self.power[k]) + EPS).log10()) as f32
+                self.logspec[k]
             } else {
                 mean
             };

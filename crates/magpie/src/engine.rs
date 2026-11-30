@@ -120,14 +120,15 @@
 //!
 //! # Memory and determinism
 //!
-//! Per speaker about 115 KB, counted from the buffer sizes: the front end about 35 KB (analysis
-//! span, YIN, a 1024 point FFT and the cepstral history), the modulation analyzer about 55 KB
-//! (two modulation spectrum tables, rings, a 128 point FFT), the rate tracker about 5.6 KB
-//! (4 s of 12-byte slots and a level histogram), the six cue baselines about 10 KB, the three
-//! step baselines about 5 KB, the rings 2.4 KB, the join of the two front ends about 6 KB (64
-//! queued frames and 64 f0 slots) and the step buffers `4 * frames + 800` bytes. The score
-//! builder keeps every scored step (about 41 bytes each, see [`ScoreBuilder`]). Nothing
-//! allocates per 10 ms frame; each step allocates its `fired` list.
+//! Per speaker about 125 KB, counted from the buffer sizes: the front end about 44 KB (analysis
+//! span, YIN, a 1024 point FFT with its tables and the cepstral history), the modulation
+//! analyzer about 56 KB (two modulation spectrum tables, rings, a 128 point FFT), the rate
+//! tracker about 5.6 KB (4 s of 12-byte slots and a level histogram), the six cue baselines
+//! about 10 KB, the three step baselines about 5 KB, the rings 2.4 KB, the join of the two
+//! front ends about 6 KB (64 queued frames and 64 f0 slots) and the step buffers
+//! `4 * frames + 800` bytes. The score builder keeps every scored step (about 41 bytes each,
+//! see [`ScoreBuilder`]). Nothing allocates per 10 ms frame; each step allocates its `fired`
+//! list.
 //! The output depends only on the samples, the times and the speaker ids, never on how the
 //! samples were chunked, and nothing panics on empty or non-finite input.
 

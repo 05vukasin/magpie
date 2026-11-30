@@ -16,6 +16,10 @@
 //! On phone audio the fundamental itself is attenuated below 300 Hz, but the harmonics keep
 //! the period, which is what YIN measures.
 //!
+//! The difference function is computed four lags at a time and only as far as the search
+//! needs: on a voiced frame the first dip below the threshold ends it (about a third of the
+//! lags at 180 Hz), with exactly the result of computing every lag first.
+//!
 //! # Voicing
 //!
 //! The aperiodicity is the `cmnd` value at the chosen lag (0 for a perfectly periodic frame,
@@ -185,29 +189,58 @@ impl Perturbation {
     }
 }
 
-/// Sum of squared differences with eight independent accumulators (vectorisable, and the
-/// summation order is fixed, so the result is deterministic).
-fn sq_diff_sum(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0f32; 8];
-    let (ca, ra) = a.as_chunks::<8>();
-    let (cb, rb) = b.as_chunks::<8>();
-    for (x, y) in ca.iter().zip(cb) {
-        for i in 0..8 {
-            let d = x[i] - y[i];
-            acc[i] += d * d;
+/// Lags of the difference function computed together (and the step of the lazy search).
+const LAG_BLOCK: usize = 4;
+
+/// The YIN difference function at `LAG_BLOCK` consecutive lags `tau0 .. tau0 + LAG_BLOCK`:
+/// for each lag the sum of squared differences between `frame[..win]` and
+/// `frame[tau..tau + win]`, with eight independent accumulators per lag (vectorisable, and
+/// the summation order is fixed, so the result is deterministic). The lags share the loads
+/// of the window and keep `LAG_BLOCK` independent dependency chains in flight; each lag is
+/// summed exactly as on its own. `frame` must hold `tau0 + LAG_BLOCK - 1 + win` samples.
+fn sq_diff_block(frame: &[f32], win: usize, tau0: usize) -> [f32; LAG_BLOCK] {
+    let head = &frame[..win];
+    let lagged: [&[f32]; LAG_BLOCK] = std::array::from_fn(|k| &frame[tau0 + k..tau0 + k + win]);
+    let mut acc = [[0f32; 8]; LAG_BLOCK];
+    let (chunks, rest) = head.as_chunks::<8>();
+    for (c, x) in chunks.iter().enumerate() {
+        for (acc_k, y) in acc.iter_mut().zip(&lagged) {
+            let y = &y[c * 8..c * 8 + 8];
+            for i in 0..8 {
+                let d = x[i] - y[i];
+                acc_k[i] += d * d;
+            }
         }
     }
-    let mut tail = 0f32;
-    for (x, y) in ra.iter().zip(rb) {
-        let d = x - y;
-        tail += d * d;
-    }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + tail
+    let body = chunks.len() * 8;
+    std::array::from_fn(|k| {
+        let mut tail = 0f32;
+        for (x, y) in rest.iter().zip(&lagged[k][body..]) {
+            let d = x - y;
+            tail += d * d;
+        }
+        let a = &acc[k];
+        ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7])) + tail
+    })
+}
+
+/// Whether point `k` of `ys` (of `n` points) is a local minimum below `threshold` in the
+/// sense of the YIN search (strictly below its left neighbour, at most its right one).
+fn is_dip(ys: &[f32], n: usize, k: usize, threshold: f32) -> bool {
+    let left = k == 0 || ys[k - 1] > ys[k];
+    let right = k + 1 >= n || ys[k] <= ys[k + 1];
+    left && right && ys[k] < threshold
 }
 
 /// One YIN estimate: (lag in samples with parabolic refinement, aperiodicity, whether the
 /// lag is an interior local minimum). `frame` must hold `win + max_tau + 1` samples and the
 /// scratch slices `max_tau + 1` values; otherwise `None`.
+///
+/// The difference function is computed lazily, a few lags at a time, and the search stops at
+/// the first local minimum below the threshold: lags beyond it cannot change the result
+/// (each `cmnd` value depends only on the lags up to its own), so the scratch slices hold
+/// valid values only up to a few lags past the chosen one. The result is identical to
+/// computing every lag first.
 // d, n, k, a, b, c follow the YIN paper and the parabola-fit notation
 #[allow(clippy::many_single_char_names)]
 pub fn yin(
@@ -228,30 +261,47 @@ pub fn yin(
         return None;
     }
     d[0] = 0.0;
-    for tau in 1..=max_tau {
-        d[tau] = sq_diff_sum(&frame[..win], &frame[tau..tau + win]);
-    }
     cmnd[0] = 1.0;
+    let n = max_tau - min_tau + 1;
     let mut acc = 0f64;
-    for tau in 1..=max_tau {
-        acc += f64::from(d[tau]);
-        cmnd[tau] = if acc > 0.0 {
-            (f64::from(d[tau]) * tau as f64 / acc) as f32
-        } else {
-            1.0
-        };
-    }
-    let ys = &cmnd[min_tau..=max_tau];
-    let n = ys.len();
+    // lags 1..=done have d and cmnd; ys index `next` is the next candidate to test
+    let mut done = 0usize;
+    let mut next = 0usize;
     let mut pick = None;
-    for k in 0..n {
-        let left = k == 0 || ys[k - 1] > ys[k];
-        let right = k + 1 >= n || ys[k] <= ys[k + 1];
-        if left && right && ys[k] < threshold {
-            pick = Some(k);
+    while done < max_tau {
+        let tau0 = done + 1;
+        let end = (tau0 + LAG_BLOCK - 1).min(max_tau);
+        // the last block is moved back to end at max_tau (every lag is summed on its own, so
+        // recomputing a lag gives the same value)
+        let start = tau0.min(max_tau + 1 - LAG_BLOCK);
+        let block = sq_diff_block(frame, win, start);
+        d[tau0..=end].copy_from_slice(&block[tau0 - start..=end - start]);
+        for tau in tau0..=end {
+            acc += f64::from(d[tau]);
+            cmnd[tau] = if acc > 0.0 {
+                (f64::from(d[tau]) * tau as f64 / acc) as f32
+            } else {
+                1.0
+            };
+        }
+        done = end;
+        if done < min_tau {
+            continue;
+        }
+        let ys = &cmnd[min_tau..=done];
+        // a candidate can be tested once its right neighbour is known (or it is the last)
+        while next < n && (next + 1 < ys.len() || done == max_tau) {
+            if is_dip(ys, n, next, threshold) {
+                pick = Some(next);
+                break;
+            }
+            next += 1;
+        }
+        if pick.is_some() {
             break;
         }
     }
+    let ys = &cmnd[min_tau..=max_tau];
     let k = pick.unwrap_or_else(|| {
         let mut best = 0;
         for (i, &y) in ys.iter().enumerate() {

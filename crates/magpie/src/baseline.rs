@@ -144,11 +144,22 @@ pub enum Deviation {
     Z,
 }
 
+/// `1 / x` when `x` is a positive, normal power of two (so that `y / x == y * (1 / x)` for
+/// every `y`), else `None`.
+fn power_of_two_inverse(x: f64) -> Option<f64> {
+    let mantissa = x.to_bits() & ((1u64 << 52) - 1);
+    let inv = 1.0 / x;
+    (x.is_normal() && x > 0.0 && mantissa == 0 && inv.is_normal()).then_some(inv)
+}
+
 /// Robust running median and MAD of one scalar cue, bounded memory.
 #[derive(Debug, Clone)]
 pub struct Baseline {
     lo: f64,
     width: f64,
+    /// `1 / width` when the width is a power of two: dividing by it is then exactly a
+    /// multiplication by its inverse.
+    inv_width: Option<f64>,
     warmup: u32,
     mad_floor: f64,
     halve_at: u32,
@@ -190,6 +201,7 @@ impl Baseline {
         Self {
             lo,
             width,
+            inv_width: power_of_two_inverse(width),
             warmup: cfg.warmup,
             mad_floor,
             halve_at: cfg.halve_at.clamp(2, 1 << 30),
@@ -208,12 +220,13 @@ impl Baseline {
         if self.frozen || !x.is_finite() {
             return false;
         }
-        let t = (f64::from(x) - self.lo) / self.width;
+        let t = self.bin_pos(f64::from(x));
         let last = self.counts.len() - 1;
         let b = if t <= 0.0 {
             0
         } else {
-            (t.floor() as usize).min(last)
+            // t > 0: truncation is the floor (and cheaper than a call to floor)
+            (t as usize).min(last)
         };
         self.counts[b] += 1;
         self.total += 1;
@@ -225,18 +238,36 @@ impl Baseline {
                 total += *c;
             }
             self.total = total;
+            self.rebuild_prefix();
+        } else {
+            // one more value in bin b: every cumulative count from b + 1 on grows by one
+            self.prefix[b + 1..].iter_mut().for_each(|p| *p += 1);
         }
         self.refresh();
         true
     }
 
-    fn refresh(&mut self) {
+    /// Position of `x` in bins from `lo`: `(x - lo) / width`.
+    #[inline]
+    fn bin_pos(&self, x: f64) -> f64 {
+        match self.inv_width {
+            Some(inv) => (x - self.lo) * inv,
+            None => (x - self.lo) / self.width,
+        }
+    }
+
+    /// Recomputes the cumulative counts from the counts.
+    fn rebuild_prefix(&mut self) {
         let mut acc = 0u32;
         self.prefix[0] = 0;
         for (i, &c) in self.counts.iter().enumerate() {
             acc += c;
             self.prefix[i + 1] = acc;
         }
+    }
+
+    /// Median and MAD from the histogram and its cumulative counts.
+    fn refresh(&mut self) {
         if self.total == 0 {
             self.median = self.lo;
             self.mad = 0.0;
@@ -247,11 +278,12 @@ impl Baseline {
         let (mut a, mut b) = (0f64, self.width * self.counts.len() as f64);
         for _ in 0..48 {
             let mid = f64::midpoint(a, b);
-            if self.cdf(self.median + mid) - self.cdf(self.median - mid) >= half {
-                b = mid;
-            } else {
-                a = mid;
-            }
+            let inside = self.cdf(self.median + mid) - self.cdf(self.median - mid) >= half;
+            // a branch-free select (the outcome is unpredictable): b = mid when inside, else
+            // a = mid
+            let keep = u64::from(inside).wrapping_neg();
+            b = f64::from_bits((mid.to_bits() & keep) | (b.to_bits() & !keep));
+            a = f64::from_bits((a.to_bits() & keep) | (mid.to_bits() & !keep));
         }
         self.mad = b;
     }
@@ -259,25 +291,36 @@ impl Baseline {
     /// Interpolated count of values below `x`.
     fn cdf(&self, x: f64) -> f64 {
         let n = self.counts.len();
-        let t = (x - self.lo) / self.width;
+        let t = self.bin_pos(x);
         if t.is_nan() || t <= 0.0 {
             return 0.0;
         }
         if t >= n as f64 {
             return f64::from(self.total);
         }
-        let b = (t.floor() as usize).min(n - 1);
+        // 0 < t < n: truncation is the floor
+        let b = (t as usize).min(n - 1);
         f64::from(self.prefix[b]) + f64::from(self.counts[b]) * (t - b as f64)
     }
 
     /// Interpolated quantile `q` (0 to 1) of the histogram.
     fn quantile(&self, q: f64) -> f64 {
         let r = q * f64::from(self.total);
-        for (b, &c) in self.counts.iter().enumerate() {
-            if c > 0 && f64::from(self.prefix[b + 1]) >= r {
-                let frac = ((r - f64::from(self.prefix[b])) / f64::from(c)).clamp(0.0, 1.0);
-                return self.lo + (b as f64 + frac) * self.width;
-            }
+        // The first bin with a value whose cumulative count reaches r. The cumulative counts
+        // never decrease, so for r > 0 the first bin reaching r is found by binary search
+        // and holds a value (an empty bin repeats the count of the one before it).
+        let b = if r > 0.0 {
+            self.prefix[1..].partition_point(|&p| f64::from(p) < r)
+        } else {
+            self.counts
+                .iter()
+                .zip(&self.prefix[1..])
+                .position(|(&c, &p)| c > 0 && f64::from(p) >= r)
+                .unwrap_or(self.counts.len())
+        };
+        if let Some(&c) = self.counts.get(b) {
+            let frac = ((r - f64::from(self.prefix[b])) / f64::from(c)).clamp(0.0, 1.0);
+            return self.lo + (b as f64 + frac) * self.width;
         }
         self.lo + self.width * self.counts.len() as f64
     }
@@ -341,6 +384,7 @@ impl Baseline {
         self.counts.iter_mut().for_each(|c| *c = 0);
         self.total = 0;
         self.updates = 0;
+        self.rebuild_prefix();
         self.refresh();
     }
 
