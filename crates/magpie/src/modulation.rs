@@ -318,7 +318,7 @@ impl Biquad {
         let alpha = sin / (2.0 * q);
         let a0 = 1.0 + alpha;
         let (b0, b1) = if high {
-            (0.5 * (1.0 + cos), -(1.0 + cos))
+            (f64::midpoint(1.0, cos), -(1.0 + cos))
         } else {
             (0.5 * (1.0 - cos), 1.0 - cos)
         };
@@ -809,12 +809,14 @@ impl ModulationAnalyzer {
     {
         for &x in samples {
             let x = if x.is_finite() { f64::from(x) } else { 0.0 };
-            let y = self.band[1].run(self.band[0].run(x));
+            let y0 = self.band[0].run(x);
+            let y = self.band[1].run(y0);
             if self.until_next == HOP_LEN {
                 self.hop_acc = 0.0;
             }
             self.hop_acc += y * y;
-            let e = self.env_lpf[1].run(self.env_lpf[0].run(y.abs()));
+            let e0 = self.env_lpf[0].run(y.abs());
+            let e = self.env_lpf[1].run(e0);
             self.decim += 1;
             if self.decim == ENV_DECIM {
                 self.decim = 0;
