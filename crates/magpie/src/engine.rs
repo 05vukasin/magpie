@@ -47,7 +47,13 @@
 //!   its speech frames when none is voiced (so a whisper is still compared with the usual
 //!   voiced spectrum); medians, as the baselines they are compared with;
 //! * **CPPS**: the median over the voiced frames of the last second;
-//! * **voicing**: voiced frames over speech frames of the last second;
+//! * **voicing**: voiced frames over speech frames (pauses left out) of the last 3 s. A whisper
+//!   is unvoiced for at least 2 s of a 3 s window (research/whispering.md: Carlin et al. held
+//!   2 to 2.5 s, Diment et al. used 3 s), so the restricted-speech rules, whose "low voicing"
+//!   is full at 0.2 and gone at 0.4, need most of 3 s unvoiced. Over one second, ordinary
+//!   speech with a few unvoiced consonants, a word end or a breath reads as low as 0.1 and
+//!   looked like a whisper; over 3 s it stays near its usual share (the low-arousal detector
+//!   keeps the share of the last second);
 //! * **pitch range**: p90 minus p10 of the voiced f0 over the last 2 s, at least 20 values;
 //! * **pause share**: share of pause frames over the last 3 s;
 //! * **articulation rate**: the [`RateTracker`]'s syllable nuclei per second of phonation
@@ -74,7 +80,7 @@
 //! | `loudness_dev_db` | step level minus the median voiced level |
 //! | `rate_dev_z` | robust z of `ln(articulation rate)` against this speaker's rate baseline (None until both are known: its rules are then skipped) |
 //! | `pause_ratio_dev` | pause share minus this speaker's usual pause share |
-//! | `voicing` | voiced frames over speech frames (last second) |
+//! | `voicing` | voiced frames over speech frames (last 3 s) |
 //! | `hnr_dev_db` | CPPS deviation |
 //! | `speech_mod` | envelope modulation |
 //! | `cry`, `scream`, `shout` | event scores |
@@ -99,9 +105,15 @@
 //! noise 120, on the 0 to 100 scale: the arousal preset scaled by 100 squared, a time constant
 //! of about one second), weighted by the speech share of the step. Steps without speech, and
 //! the time when the speaker is not heard (other speakers, [`Engine::silence`]), only predict,
-//! so the uncertainty grows. The reported band is the tracked stress minus and plus the fuzzy
-//! half-widths of the last scored step combined in quadrature with the tracker's standard
-//! deviation, clamped to 0..100.
+//! so the uncertainty grows. So does a step on which the rules ran but none could fire (no
+//! usable pitch and no other cue off the speaker's usual, for example): it is not a
+//! measurement, so its [`Frame::stress`] is `None` (the band still carries the tracked value),
+//! while its score step keeps the tracked value as the speaker's reading (the speaker is
+//! talking, and the call score counts speech time and restricted speech from the readings).
+//! Nothing defaults to the middle of the scale: a weak restricted-speech degree alone no longer
+//! makes a stress of 50 (see [`crate::fuzzy::RuleBase::constrained_floor`]). The reported band
+//! is the tracked stress minus and plus the fuzzy half-widths of the last scored step combined
+//! in quadrature with the tracker's standard deviation, clamped to 0..100.
 //!
 //! Arousal is `0.5 + A / 4` clamped to 0..1, with `A` the weighted mean of the robust z of
 //! pitch (weight 0.45), pitch range (0.20), spectral flatness (minus the alpha z, 0.20) and
@@ -291,8 +303,9 @@ pub struct Frame {
     pub speaker: u32,
     /// Share of the step that was speech, 0 to 1.
     pub speech: f32,
-    /// Stress 0 to 100 (tracked); None while the speaker's baseline is warming up, and on a
-    /// step with too little speech to be read (the tracker then only predicts).
+    /// Stress 0 to 100 (tracked); None while the speaker's baseline is warming up, on a step
+    /// with too little speech to be read, and on a step where no rule could fire (the tracker
+    /// then only predicts; [`Frame::band`] still carries the tracked value).
     pub stress: Option<f32>,
     /// Uncertainty band of stress (low, high). Reported from the tracker as soon as it has a
     /// value, also on steps without speech, where it widens.
@@ -328,6 +341,10 @@ const BLOCK_FRAMES: usize = 100;
 const RANGE_FRAMES: usize = 200;
 /// Fewest voiced values for a pitch range.
 const MIN_RANGE_VOICED: usize = 20;
+/// Frames of the voiced share of speech for the voicing rule input (3 s: whisper is unvoiced for
+/// at least 2 s of a 3 s window, research/whispering.md, while ordinary speech is voiced for
+/// half or more of its speech frames).
+const VOICING_FRAMES: usize = 300;
 /// Frames of pause history for the pause share (3 s).
 const PAUSE_FRAMES: usize = 300;
 /// Frames of level history for the envelope modulation (1 s, so DFT bin k is k Hz).
@@ -996,11 +1013,56 @@ impl Block {
     }
 }
 
+/// The voiced share of the speech frames over the last [`VOICING_FRAMES`] frames of one speaker
+/// (fixed ring, running counts).
+#[derive(Debug, Clone)]
+struct VoicedShare {
+    /// Per frame: bit 0 speech, bit 1 voiced speech.
+    flags: [u8; VOICING_FRAMES],
+    pos: usize,
+    speech: usize,
+    voiced: usize,
+}
+
+impl VoicedShare {
+    fn new() -> Self {
+        Self {
+            flags: [0; VOICING_FRAMES],
+            pos: 0,
+            speech: 0,
+            voiced: 0,
+        }
+    }
+
+    fn push(&mut self, f: &FrameFeatures) {
+        let speech = is_speech(f);
+        let flag = u8::from(speech) | (u8::from(speech && f.voiced) << 1);
+        let old = std::mem::replace(&mut self.flags[self.pos], flag);
+        self.speech = self.speech + usize::from(speech) - usize::from(old & 1);
+        self.voiced = self.voiced + usize::from(flag >> 1) - usize::from(old >> 1);
+        self.pos = (self.pos + 1) % VOICING_FRAMES;
+    }
+
+    /// Voiced over speech frames (0 without speech).
+    fn share(&self) -> f32 {
+        ratio(self.voiced, self.speech)
+    }
+}
+
 /// Whether a frame counts as speech: outside a pause, and voiced or at least
 /// [`SILENCE_DB`] loud. The level test drops the first 150 ms of a silence, which the causal
 /// pause detector cannot flag yet, so digital silence never reads as a hushed voice.
 fn is_speech(f: &FrameFeatures) -> bool {
     !f.pause && (f.voiced || f.db >= SILENCE_DB)
+}
+
+/// Whether the rules measured a stress on a step. On a step whose rules ran but where none could
+/// fire (for example no usable pitch and no other cue off the speaker's usual) the tracker only
+/// predicts, as on a step without speech, and the frame does not report the held value as a
+/// new measurement (its band still carries it). The low-arousal detector still reads the step:
+/// it has its own rule and needs no stress rule to fire.
+fn measured(outcome: Option<&Outcome>) -> bool {
+    outcome.is_some_and(|out| out.stress.is_some())
 }
 
 /// Whether any event score is above [`EVENT_ON`].
@@ -1016,6 +1078,8 @@ struct StepStats {
     speech: f32,
     voicing: f32,
     voicing_speech: f32,
+    /// Voiced share of the speech frames over the last 3 s (the voicing rule input).
+    voicing_sustained: f32,
     pause_ratio: f32,
     f0: Option<f32>,
     alpha: Option<f32>,
@@ -1064,6 +1128,8 @@ struct Analysis {
     acc: StepAcc,
     /// The last second of frames, for the rule inputs.
     block: Block,
+    /// The voiced share of the speech of the last 3 s, for the voicing rule input.
+    voiced_share: VoicedShare,
     f0_ring: Ring,
     pause_ring: Ring,
     db_ring: Ring,
@@ -1144,6 +1210,7 @@ impl Speaker {
                 half_hi: 0.0,
                 acc: StepAcc::new(),
                 block: Block::new(),
+                voiced_share: VoicedShare::new(),
                 f0_ring: Ring::new(RANGE_FRAMES),
                 pause_ring: Ring::new(PAUSE_FRAMES),
                 db_ring: Ring::new(MOD_FRAMES),
@@ -1217,6 +1284,7 @@ impl Analysis {
         self.db_ring.push(db);
         self.acc.add(f, &ev);
         self.block.push(f);
+        self.voiced_share.push(f);
         let hop = u64::try_from(HOP_LEN).unwrap_or(160);
         let stream_end = f
             .index
@@ -1246,6 +1314,7 @@ impl Analysis {
             speech: ratio(speech_frames, frames),
             voicing: ratio(acc.voiced, frames),
             voicing_speech: block.voicing_speech,
+            voicing_sustained: self.voiced_share.share(),
             pause_ratio: ratio(pauses, held.len()),
             f0: block.f0,
             alpha: block.alpha,
@@ -1357,7 +1426,7 @@ impl Analysis {
             loudness_dev_db: cues.loudness_dev_db,
             rate_dev_z: cues.rate_dev_z,
             pause_ratio_dev: dev.pause_dev,
-            voicing: Some(st.voicing_speech),
+            voicing: Some(st.voicing_sustained),
             hnr_dev_db: cues.cpps_dev_db,
             speech_mod: st.speech_mod,
             cry: Some(ev.cry),
@@ -1416,18 +1485,19 @@ impl Analysis {
         flat: Option<f32>,
     ) -> (Frame, Step) {
         let flat = flat.filter(|_| outcome.is_some());
-        let stress = self.stress.value().filter(|_| outcome.is_some());
+        let tracked = self.stress.value().filter(|_| outcome.is_some());
+        let stress = tracked.filter(|_| measured(outcome));
         let band = match (self.stress.value(), self.stress.std()) {
             (Some(value), Some(sd)) => Some(widen(value, sd, self.half_lo, self.half_hi)),
             _ => None,
         };
-        let arousal = self.arousal.value().filter(|_| stress.is_some());
+        let arousal = self.arousal.value().filter(|_| tracked.is_some());
         let constrained = outcome.map_or(0.0, |out| out.constrained);
         let fired: Vec<&'static str> = match outcome {
             Some(out) => out.fired().iter().map(|rule| rule.name).collect(),
             None => Vec::new(),
         };
-        let active = stress.map(|value| Reading {
+        let active = tracked.map(|value| Reading {
             speaker: self.id,
             stress: value,
             stress_lo: band.map(|edges| edges.0),
@@ -1740,7 +1810,9 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::{FlatDetector, FlatInputs};
+    use super::{FlatDetector, FlatInputs, VOICING_FRAMES, VoicedShare, measured};
+    use crate::frame::FrameFeatures;
+    use crate::fuzzy::deviation;
 
     /// 100 ms steps.
     const HOP: f64 = 0.1;
@@ -1888,5 +1960,86 @@ mod tests {
         run(&mut calm, &usual(), 180);
         let out = run(&mut calm, &after, 40);
         assert!(max_of(&out) < 0.01, "{}", max_of(&out));
+    }
+
+    fn frame(voiced: bool, pause: bool, db: f32) -> FrameFeatures {
+        FrameFeatures {
+            index: 0,
+            t_ms: 0,
+            db,
+            loudness_db: db,
+            pause,
+            voiced,
+            voicing_p: if voiced { 0.9 } else { 0.1 },
+            f0_st: voiced.then_some(10.0),
+            tilt: -6.0,
+            alpha: 10.0,
+            hammarberg: 15.0,
+            hf_ratio: 0.1,
+            flatness: 0.1,
+            centroid: 1000.0,
+            rolloff: 2000.0,
+            cpps: voiced.then_some(8.0),
+        }
+    }
+
+    #[test]
+    fn ordinary_speech_keeps_its_voiced_share_over_three_seconds() {
+        // per 100 ms: 6 voiced frames, 2 unvoiced consonant frames, 2 pause frames; and one
+        // 200 ms unvoiced stretch (a breath or an "s" cluster) per second
+        let mut share = VoicedShare::new();
+        for k in 0..VOICING_FRAMES {
+            let f = if k % 100 >= 80 {
+                frame(false, false, -40.0)
+            } else {
+                match k % 10 {
+                    0..=5 => frame(true, false, -25.0),
+                    6 | 7 => frame(false, false, -40.0),
+                    _ => frame(false, true, -70.0),
+                }
+            };
+            share.push(&f);
+        }
+        // 48 voiced of 84 speech frames per second (pauses left out): above the 0.4 where
+        // "low voicing" of the restricted-speech rules is gone
+        let s = share.share();
+        assert!((s - 48.0 / 84.0).abs() < 1e-6, "{s}");
+        assert!(s > 0.4);
+    }
+
+    #[test]
+    fn whisper_reads_unvoiced_and_pauses_do_not_count() {
+        let mut share = VoicedShare::new();
+        for k in 0..VOICING_FRAMES {
+            // unvoiced speech-like frames with pauses in between
+            share.push(&frame(false, k % 4 == 0, -45.0));
+        }
+        assert_eq!(share.share(), 0.0);
+        // the window forgets: 3 s of voiced speech afterwards reads fully voiced
+        for _ in 0..VOICING_FRAMES {
+            share.push(&frame(true, false, -25.0));
+        }
+        assert_eq!(share.share(), 1.0);
+        // silence only: no speech, share 0
+        let mut quiet = VoicedShare::new();
+        quiet.push(&frame(false, true, -200.0));
+        assert_eq!(quiet.share(), 0.0);
+    }
+
+    #[test]
+    fn a_step_where_no_rule_fires_is_not_a_measurement() {
+        let fuzzy = deviation::engine();
+        assert!(!measured(None));
+        let none = fuzzy.infer(&deviation::Inputs::default().to_array());
+        assert!(!measured(Some(&none)));
+        let calm = fuzzy.infer(
+            &deviation::Inputs {
+                pitch_dev_st: Some(0.0),
+                tilt_dev_db: Some(0.0),
+                ..Default::default()
+            }
+            .to_array(),
+        );
+        assert!(measured(Some(&calm)));
     }
 }

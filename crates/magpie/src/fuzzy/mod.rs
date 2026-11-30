@@ -132,6 +132,15 @@ pub const STRESS_TERMS: [Mf; 3] = [
 ];
 /// Name reported in the fired list when the constrained guard keeps stress out of "low".
 pub const GUARD_NAME: &str = "constrained: not calm";
+/// Constrained degrees where the guard's medium floor starts and reaches full strength: the
+/// event terms of the rule bases (no below 0.3, yes from 0.6). Below the start the guard only
+/// caps "low" and never makes a stress by itself (see [`RuleBase::constrained_floor`]).
+pub const GUARD_ON: (f64, f64) = (0.3, 0.6);
+
+/// How far `c` is into [`GUARD_ON`], 0 to 1.
+fn guard_on(c: f64) -> f64 {
+    ((c - GUARD_ON.0) / (GUARD_ON.1 - GUARD_ON.0)).clamp(0.0, 1.0)
+}
 
 /// A membership function. Values come in as `f32`; the arithmetic is `f64`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -322,9 +331,12 @@ pub struct RuleBase<'a> {
     /// Memberships of low, medium and high stress on 0 to 100.
     pub stress_terms: [Mf; 3],
     /// The constrained guard. With `f > 0` and constrained at `c`, after the rules the low stress
-    /// activation is capped at `1 - c` and the medium one raised to at least `f * c`, so
-    /// restricted speech never reads as calm (and has a stress even when no stress rule could
-    /// run). 0 turns it off, as in the reference prototype, which only reports it separately.
+    /// activation is capped at `1 - c`, so restricted speech never reads as calm. Once `c` is
+    /// genuinely high the medium activation is also raised to at least `f * c * g`, with `g`
+    /// rising from 0 at `c` = 0.3 to 1 from `c` = 0.6 ([`GUARD_ON`]), so clearly restricted speech
+    /// has a stress even when no stress rule could run. A weak `c` alone never makes a stress:
+    /// without any stress rule the result stays `None` (not a forced 50). 0 turns the guard off,
+    /// as in the reference prototype, which only reports it separately.
     pub constrained_floor: f32,
 }
 
@@ -646,8 +658,9 @@ impl<'a> Engine<'a> {
         let floor = f64::from(self.base.constrained_floor);
         if floor > 0.0 && constrained > 0.0 {
             let c = constrained.min(1.0);
+            let raise = floor * c * guard_on(c);
             let low = act[0].min(1.0 - c);
-            let medium = act[1].max(floor * c);
+            let medium = act[1].max(raise);
             // exact comparison on purpose: did the guard change a degree at all?
             #[allow(clippy::float_cmp)]
             let changed = low != act[0] || medium != act[1];
@@ -656,7 +669,7 @@ impl<'a> Engine<'a> {
             }
             act[0] = low;
             act[1] = medium;
-            any_stress = true;
+            any_stress |= raise > 0.0;
         }
         out.degrees = Degrees {
             low: crate::narrow(act[0]),

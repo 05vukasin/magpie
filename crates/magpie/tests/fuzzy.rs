@@ -265,6 +265,55 @@ fn whisper_with_usual_pitch_is_still_not_calm() {
 }
 
 #[test]
+fn weak_restricted_evidence_alone_makes_no_stress() {
+    // voicing 0.35: "low" at 0.25, so C1 = 0.25, under the guard's start (0.3); no stress rule
+    // can run, so there is no stress at all (not a forced 50)
+    let r = dev(deviation::Inputs {
+        voicing: Some(0.35),
+        speech_mod: Some(0.8),
+        ..Default::default()
+    });
+    assert!((r.constrained - 0.25).abs() < 1e-6, "{}", r.constrained);
+    assert_eq!(r.stress, None);
+    assert_eq!(r.degrees.medium, 0.0);
+    assert!(!r.has_fired(GUARD_NAME));
+}
+
+#[test]
+fn weak_restricted_evidence_still_caps_calm() {
+    // the calm rules fire fully; constrained 0.25 caps "low" at 0.75 and adds no medium
+    let r = dev(deviation::Inputs {
+        voicing: Some(0.35),
+        speech_mod: Some(0.8),
+        ..neutral()
+    });
+    assert!((r.degrees.low - 0.75).abs() < 1e-6, "{:?}", r.degrees);
+    assert_eq!(r.degrees.medium, 0.0);
+    assert!(r.has_fired(GUARD_NAME));
+    let s = r.stress.expect("stress");
+    assert!((s - LOW_ONLY).abs() < 2.0, "{s}");
+}
+
+#[test]
+fn guard_medium_floor_ramps_in_between_0_3_and_0_6() {
+    // voicing 0.29: "low" at 0.55, so C1 = 0.55 and the medium floor is 0.55 * 25 / 30
+    let r = dev(deviation::Inputs {
+        voicing: Some(0.29),
+        speech_mod: Some(0.8),
+        ..Default::default()
+    });
+    assert!((r.constrained - 0.55).abs() < 1e-6, "{}", r.constrained);
+    let want = 0.55 * (0.55 - 0.3) / 0.3;
+    assert!(
+        (f64::from(r.degrees.medium) - want).abs() < 1e-6,
+        "{:?}",
+        r.degrees
+    );
+    // medium alone defuzzifies to the middle of the scale
+    assert!((r.stress.expect("stress") - 50.0).abs() < 1e-3);
+}
+
+#[test]
 fn hushed_voice_is_partly_constrained_and_not_calm() {
     let r = dev(deviation::Inputs {
         loudness_dev_db: Some(-10.0),
