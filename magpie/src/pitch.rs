@@ -5,12 +5,12 @@
 //! The difference function `d(tau) = sum_j (x[j] - x[j + tau])^2` over a window of [`WIN`]
 //! samples, its cumulative mean normalised form `cmnd(tau) = d(tau) tau / sum_{1..tau} d`,
 //! the first local minimum of `cmnd` below [`THRESHOLD`] inside the lag range (else the global
-//! minimum) and a parabolic refinement: the same steps, window and threshold as emotion-lab's
+//! minimum) and a parabolic refinement: the same steps, window and threshold as the reference implementation's
 //! `fast_prosody` (librosa.yin with frame 1024, window 512, threshold 0.1).
 //!
 //! The range is [`FMIN_HZ`] to [`FMAX_HZ`] (60 to 600 Hz): low male voices down to 60 Hz and
 //! raised, shouted or child voices up to 600 Hz (screams above that are left to the event
-//! detectors). emotion-lab used 70 to 450 Hz. A lag range of 26 to 267 samples and the
+//! detectors). the reference implementation used 70 to 450 Hz. A lag range of 26 to 267 samples and the
 //! 512-sample window make the pitch frame `512 + 267 + 1 = 780` samples (48.75 ms).
 //!
 //! On phone audio the fundamental itself is attenuated below 300 Hz, but the harmonics keep
@@ -22,7 +22,7 @@
 //! about 1 for noise); the voicing probability is `1 - aperiodicity`, clamped to 0..1. A frame
 //! is voiced when its aperiodicity is at most [`MAX_APERIODICITY`], its lag is a true interior
 //! minimum (not the edge of the range), its f0 lies inside the range and its level is at least
-//! [`MIN_DB`]. emotion-lab used a normalised autocorrelation above 0.5 at the YIN period;
+//! [`MIN_DB`]. the reference implementation used a normalised autocorrelation above 0.5 at the YIN period;
 //! `cmnd` is close to `1 - autocorrelation`, so 0.35 is a slightly stricter version of it.
 //!
 //! # Jitter

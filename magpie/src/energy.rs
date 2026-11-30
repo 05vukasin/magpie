@@ -3,7 +3,7 @@
 //! # Level
 //!
 //! [`frame_rms_db`] gives `20 log10(rms + 1e-10)` over the raw 25 ms frame, in dBFS (the same
-//! formula as emotion-lab, which used 64 ms frames): a full-scale sine is -3 dB, digital
+//! formula as the reference implementation, which used 64 ms frames): a full-scale sine is -3 dB, digital
 //! silence -200 dB. Phone audio passes an AGC, so absolute level means little; use it
 //! relative to the speaker's baseline ([`crate::baseline`]) or to the noise floor.
 //!
@@ -22,7 +22,7 @@
 //! the second test applies. A run of candidates becomes a pause once it lasts
 //! [`MIN_PAUSE_MS`] (150 ms); the frames of that first 150 ms then count towards the pause
 //! ratio too, but a frame is flagged `pause` only from that moment on (the detector is
-//! causal). The pause ratio is the time in pauses over all time. emotion-lab used a simpler,
+//! causal). The pause ratio is the time in pauses over all time. the reference implementation used a simpler,
 //! non-streaming rule (frames 35 dB below the loudest frame of the window, no minimum
 //! length), so the numbers are not comparable.
 //!

@@ -161,7 +161,7 @@ pub fn remove_dc(frame: &mut [f32]) {
 }
 
 /// Pre-emphasis inside one frame, `y[j] = x[j] - coef * x[j - 1]` and
-/// `y[0] = (1 - coef) * x[0]` (Kaldi's convention, also emotion-lab's fbank).
+/// `y[0] = (1 - coef) * x[0]` (Kaldi's convention, also the reference implementation's fbank).
 pub fn pre_emphasis(frame: &mut [f32], coef: f32) {
     if frame.is_empty() || coef == 0.0 {
         return;
