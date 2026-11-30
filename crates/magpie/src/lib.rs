@@ -40,6 +40,7 @@ pub mod frame;
 pub mod fuzzy;
 pub mod modulation;
 pub mod pitch;
+pub mod rate;
 pub mod score;
 pub mod spectrum;
 pub mod track;
