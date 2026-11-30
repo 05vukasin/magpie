@@ -9,7 +9,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod baseline;
+pub mod energy;
+pub mod frame;
+pub mod pitch;
 pub mod score;
+pub mod spectrum;
 
 pub use score::{call_score, Band, CallScore, Config, Reading, ScoreBuilder, Step, VocalEvents};
 
