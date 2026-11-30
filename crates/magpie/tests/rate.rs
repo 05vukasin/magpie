@@ -95,6 +95,30 @@ fn five_hz_modulation_reads_as_five_per_second() {
 }
 
 #[test]
+fn a_short_stretch_gives_only_the_early_rate() {
+    // 1.5 s of 5 Hz speech: about 7 nuclei, fewer than the 10 a rate needs
+    let mut t = RateTracker::new(RateConfig::default());
+    let r = run(&mut t, &speech(150, 5.0));
+    assert!((4..10).contains(&r.nuclei), "{r:?}");
+    assert!(r.artic_rate.is_none(), "{r:?}");
+    assert!(near(r.artic_rate_early, 5.0, 1.0), "{r:?}");
+    // once 10 nuclei are in, the early rate is the rate
+    let r = run(&mut t, &speech(450, 5.0)[150..]);
+    assert!(r.artic_rate.is_some());
+    assert_eq!(r.artic_rate_early, r.artic_rate);
+    // the early minimum is clamped to the full one
+    let cfg = RateConfig {
+        min_nuclei: 3,
+        min_nuclei_early: 8,
+        ..RateConfig::default()
+    };
+    let mut t = RateTracker::new(cfg);
+    let r = run(&mut t, &speech(150, 5.0));
+    assert_eq!(r.artic_rate_early, r.artic_rate);
+    assert!(r.artic_rate.is_some());
+}
+
+#[test]
 fn three_hz_modulation_reads_as_three_per_second() {
     let mut t = RateTracker::new(RateConfig::default());
     let r = run(&mut t, &speech(600, 3.0));

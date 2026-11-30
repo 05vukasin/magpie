@@ -36,6 +36,12 @@
 //!
 //! The opening turns of a call (the neutral clips the baselines warm up on) are left out of
 //! every metric except the event false alarms.
+//!
+//! Every table also has a **lag-aware** row (`settle`): the same metrics with each turn read
+//! from `--settle` seconds (1.0 by default) after its start, as in the evaluation harness. The
+//! calibration sets switch emotion every two to three seconds, while the stress tracker has a
+//! time constant of about a second, so the plain turn mean partly scores the previous clip.
+//! The descent still maximises the plain objective.
 
 // Statistics over counts and indices: the casts are the arithmetic.
 #![allow(
@@ -82,6 +88,9 @@ pub enum CalibCmd {
         /// Output JSON.
         #[arg(long, value_name = "OUT_JSON")]
         out: PathBuf,
+        /// Settle time of the lag-aware metrics, seconds.
+        #[arg(long, value_name = "SECONDS", default_value_t = eval::DEFAULT_SETTLE_S)]
+        settle: f64,
     },
     /// Fit memberships and rule weights on FIT dumps; report on the others.
     Fit {
@@ -113,6 +122,9 @@ pub enum CalibCmd {
         /// ... and the separation on this `--report` set stays within 2 % of the shipped one.
         #[arg(long, value_name = "NAME", requires = "improve")]
         keep: Option<String>,
+        /// Settle time of the lag-aware report rows, seconds.
+        #[arg(long, value_name = "SECONDS", default_value_t = eval::DEFAULT_SETTLE_S)]
+        settle: f64,
     },
     /// Population pitch priors per sex from the neutral turns of single-speaker calls.
     Priors {
@@ -128,7 +140,12 @@ pub enum CalibCmd {
 /// Runs a `calib` subcommand.
 pub fn run(cmd: CalibCmd) -> Result<(), String> {
     match cmd {
-        CalibCmd::Dump { labels, audio, out } => run_dump(&labels, &audio, &out),
+        CalibCmd::Dump {
+            labels,
+            audio,
+            out,
+            settle,
+        } => run_dump(&labels, &audio, &out, settle),
         CalibCmd::Fit {
             fit,
             report,
@@ -139,6 +156,7 @@ pub fn run(cmd: CalibCmd) -> Result<(), String> {
             ablate,
             improve,
             keep,
+            settle,
         } => run_fit(
             &fit,
             &report,
@@ -146,6 +164,7 @@ pub fn run(cmd: CalibCmd) -> Result<(), String> {
                 sweeps: if no_descent { 0 } else { sweeps },
                 ablate,
                 gate: improve.zip(keep),
+                settle,
             },
             out.as_deref(),
             start.as_deref(),
@@ -376,7 +395,7 @@ fn load_dump(path: &Path) -> Result<Vec<CallDump>, String> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn run_dump(labels: &Path, audio_dir: &Path, out: &Path) -> Result<(), String> {
+fn run_dump(labels: &Path, audio_dir: &Path, out: &Path, settle: f64) -> Result<(), String> {
     let files =
         eval::label_files(labels).map_err(|e| format!("cannot list {}: {e}", labels.display()))?;
     let mut calls = Vec::new();
@@ -407,6 +426,10 @@ fn run_dump(labels: &Path, audio_dir: &Path, out: &Path) -> Result<(), String> {
     );
     println!("{}", Metrics::header());
     println!("{}", metrics(&calls, &engine_tracks).row("engine"));
+    println!(
+        "{}",
+        metrics_settled(&calls, &engine_tracks, settle).row(&settled_name("engine", settle))
+    );
     let text = serde_json::to_string(&calls).map_err(|e| format!("cannot encode: {e}"))?;
     std::fs::write(out, text).map_err(|e| format!("{}: {e}", out.display()))?;
     println!("dump written to {}", out.display());
@@ -664,6 +687,18 @@ fn in_turn(s: &StepRec, t: &TurnInfo) -> bool {
 
 /// The metrics of `calls` with the stress tracks `tracks` (one per call).
 pub fn metrics(calls: &[CallDump], tracks: &[Vec<StressPoint>]) -> Metrics {
+    metrics_settled(calls, tracks, 0.0)
+}
+
+/// The name of a lag-aware row.
+pub fn settled_name(name: &str, settle: f64) -> String {
+    format!("{name} settle {settle:.1}s")
+}
+
+/// [`metrics`] with each turn's stress read from `settle` seconds after its start
+/// ([`eval::turn_settled_stress`]); a `settle` of 0 gives [`metrics`]. Event onsets are
+/// counted over the whole turn either way.
+pub fn metrics_settled(calls: &[CallDump], tracks: &[Vec<StressPoint>], settle: f64) -> Metrics {
     let mut m = Metrics::default();
     let mut calm = Vec::new();
     let mut strong = Vec::new();
@@ -692,7 +727,8 @@ pub fn metrics(calls: &[CallDump], tracks: &[Vec<StressPoint>]) -> Metrics {
             if t.opening {
                 continue;
             }
-            let Some(stress) = eval::turn_mean_stress(track, t.start, t.end, t.speaker) else {
+            let Some(stress) = eval::turn_settled_stress(track, t.start, t.end, t.speaker, settle)
+            else {
                 continue;
             };
             if t.is_neutral() {
@@ -1305,11 +1341,18 @@ fn load_all(paths: &[PathBuf]) -> Result<Vec<CallDump>, String> {
     Ok(all)
 }
 
-fn report_rows(name: &str, calls: &[CallDump], models: &[(&str, &Model<'_>)]) -> String {
+fn report_rows(
+    name: &str,
+    calls: &[CallDump],
+    models: &[(&str, &Model<'_>)],
+    settle: f64,
+) -> String {
     let mut out = format!("== {name} ({} calls)\n{}\n", calls.len(), Metrics::header());
     for (label, model) in models {
-        let m = metrics(calls, &replay_all(calls, model));
-        let _ = writeln!(out, "{}", m.row(label));
+        let tracks = replay_all(calls, model);
+        let _ = writeln!(out, "{}", metrics(calls, &tracks).row(label));
+        let m = metrics_settled(calls, &tracks, settle);
+        let _ = writeln!(out, "{}", m.row(&settled_name(label, settle)));
     }
     out
 }
@@ -1323,6 +1366,8 @@ pub struct FitOptions {
     pub ablate: bool,
     /// Gate on (improve set, keep set).
     pub gate: Option<(String, String)>,
+    /// Settle time of the lag-aware report rows, seconds.
+    pub settle: f64,
 }
 
 /// Largest relative loss of separation on the keep set that a gated change may cause.
@@ -1491,13 +1536,13 @@ fn run_fit(
     if let Some(m) = &lr_model {
         models.push(("logistic (replay)", m));
     }
-    print!("{}", report_rows("FIT", &fit_calls, &models));
+    print!("{}", report_rows("FIT", &fit_calls, &models, opts.settle));
     for r in report {
         let (name, path) = r
             .split_once('=')
             .ok_or_else(|| format!("--report {r}: expected NAME=DUMP"))?;
         let calls = load_dump(Path::new(path))?;
-        print!("{}", report_rows(name, &calls, &models));
+        print!("{}", report_rows(name, &calls, &models, opts.settle));
         if opts.ablate {
             print!("{}", ablation_rows(name, &calls, &params));
         }

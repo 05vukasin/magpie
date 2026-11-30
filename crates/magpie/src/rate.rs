@@ -49,6 +49,14 @@
 //! articulation rate also below [`RateConfig::min_phonation_ms`] of phonation. A count of `N`
 //! nuclei has a relative error of about `1 / sqrt(N)` (32 % at 10, 22 % at 20), so a single
 //! window is noisy: compare rates against the speaker's own baseline and over several windows.
+//!
+//! * `artic_rate_early`: a provisional articulation rate from [`RateConfig::min_nuclei_early`]
+//!   nuclei (4) on, with the same phonation requirement, so a short turn (a 2 to 3 s
+//!   utterance holds 6 to 12 syllables) still gives a rate. It equals `artic_rate` once that
+//!   exists; below [`RateConfig::min_nuclei`] its relative error is 1 / sqrt(N) (50 % at 4),
+//!   so a user should widen its uncertainty by `sqrt(min_nuclei / N)`. The engine does not
+//!   use it yet (on the phone evaluation it did not pass the acceptance rule).
+//!
 //! The most recent one or two nuclei are confirmed only a few frames late, which biases both
 //! rates down by at most a few percent.
 //!
@@ -86,6 +94,8 @@ pub const THRESHOLD_DB: f32 = 25.0;
 pub const MIN_GAP_MS: u32 = 100;
 /// Default fewest nuclei in the window for a rate.
 pub const MIN_NUCLEI: u32 = 10;
+/// Default fewest nuclei in the window for a provisional (early) articulation rate.
+pub const MIN_NUCLEI_EARLY: u32 = 4;
 /// Default least phonation time in the window for an articulation rate, ms.
 pub const MIN_PHONATION_MS: u32 = 1000;
 /// Default length of a long pause, ms.
@@ -121,6 +131,9 @@ pub struct RateConfig {
     pub min_gap_ms: u32,
     /// Fewest nuclei in the window for a rate ([`MIN_NUCLEI`], at least 1).
     pub min_nuclei: u32,
+    /// Fewest nuclei in the window for the provisional articulation rate
+    /// ([`MIN_NUCLEI_EARLY`], clamped to 1 to `min_nuclei`).
+    pub min_nuclei_early: u32,
     /// Least phonation time in the window for an articulation rate, ms
     /// ([`MIN_PHONATION_MS`]).
     pub min_phonation_ms: u32,
@@ -139,6 +152,7 @@ impl RateConfig {
         threshold_db: THRESHOLD_DB,
         min_gap_ms: MIN_GAP_MS,
         min_nuclei: MIN_NUCLEI,
+        min_nuclei_early: MIN_NUCLEI_EARLY,
         min_phonation_ms: MIN_PHONATION_MS,
         pause_lead_ms: MIN_PAUSE_MS,
         long_pause_ms: LONG_PAUSE_MS,
@@ -160,6 +174,9 @@ pub struct RateFeatures {
     pub nuclei_per_s: Option<f32>,
     /// Articulation rate: nuclei per second of phonation (window time outside pauses).
     pub artic_rate: Option<f32>,
+    /// Provisional articulation rate, from [`RateConfig::min_nuclei_early`] nuclei on (the
+    /// same value as `artic_rate` once that exists; check `nuclei` for its reliability).
+    pub artic_rate_early: Option<f32>,
     /// Mean length of the pauses in the window, ms (`None` without a pause).
     pub mean_pause_ms: Option<f32>,
     /// Time in pauses over the window time, 0 to 1.
@@ -200,6 +217,7 @@ pub struct RateTracker {
     threshold: f32,
     min_gap: u64,
     min_nuclei: u32,
+    min_nuclei_early: u32,
     min_phonation: usize,
     lead: usize,
     long: usize,
@@ -246,6 +264,7 @@ impl RateTracker {
             threshold: positive_or(cfg.threshold_db, THRESHOLD_DB),
             min_gap: ms_frames(cfg.min_gap_ms) as u64,
             min_nuclei: cfg.min_nuclei.max(1),
+            min_nuclei_early: cfg.min_nuclei_early.clamp(1, cfg.min_nuclei.max(1)),
             min_phonation: ms_frames(cfg.min_phonation_ms).max(1),
             lead: ms_frames(cfg.pause_lead_ms).min(cap),
             long: ms_frames(cfg.long_pause_ms).max(1),
@@ -454,11 +473,13 @@ impl RateTracker {
         let phonation = held - pause_frames.min(held);
         let phonation_s = phonation as f32 * HOP_MS as f32 / 1000.0;
         let enough = nuclei >= self.min_nuclei;
+        let phonated = phonation >= self.min_phonation;
+        let artic = nuclei as f32 / phonation_s;
         RateFeatures {
             nuclei,
             nuclei_per_s: enough.then(|| nuclei as f32 / window_s),
-            artic_rate: (enough && phonation >= self.min_phonation)
-                .then(|| nuclei as f32 / phonation_s),
+            artic_rate: (enough && phonated).then_some(artic),
+            artic_rate_early: (nuclei >= self.min_nuclei_early && phonated).then_some(artic),
             mean_pause_ms: (runs > 0).then(|| pause_frames as f32 * HOP_MS as f32 / runs as f32),
             pause_ratio: pause_frames as f32 / held as f32,
             pauses_per_min: runs as f32 * 60.0 / window_s,
