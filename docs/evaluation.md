@@ -34,11 +34,74 @@ speed); `magpie-cli calib` adds the ordinal, AUC and false-alarm metrics of
 - agreement with the labels (for example concordance correlation for arousal, F1 for vocal
   events and for episodes);
 - calibration of the uncertainty band (how often the label falls inside it);
-- results on phone-band audio separately from wideband audio.
+- results on phone-band audio separately from wideband audio (the simulated channel is
+  ready, see [phone-channel evaluation](#phone-channel-evaluation); real phone recordings are
+  still to come).
 
 Only corpora whose licence allows commercial use are used for anything that ships, and every
 corpus is recorded with its source, revision, checksum and licence. Accuracy numbers will be
 added here, with the corpus and the commit they were measured on, once the harness runs.
+
+## Phone-channel evaluation
+
+Every evaluation can also be run as if the audio had come over a phone line. `--phone <profile>`
+runs each call's audio through a simulated channel before the engine sees it; the speaker turns
+of the labels still hold, because the output keeps the length and timing of the input. The same
+option works on `analyze`.
+
+```sh
+magpie-cli eval --labels LABELS --audio AUDIO --phone phone --json phone.json
+magpie-cli eval --labels LABELS --audio AUDIO --phone phone,noise=15,pink
+magpie-cli analyze call.wav --phone g711
+```
+
+The table starts with a `channel:` line naming the profile and the JSON report records it under
+`phone` (the canonical profile, a description, the channel and the noise settings). Compare a
+run with `--phone phone` against the same run without it (`none`, the default) to see what the
+channel costs each metric.
+
+| Profile | What it models |
+|---|---|
+| `none` | Nothing: the audio as it is (the default). |
+| `narrowband` | The telephone band: a 4th-order Butterworth high-pass at 300 Hz and low-pass at 3400 Hz (cascaded biquads), then 16 kHz to 8 kHz and back with a 127-tap Blackman-windowed sinc low-pass at 3.7 kHz. |
+| `g711` | `narrowband` plus G.711 mu-law coding at 8 kHz (8-bit companding, as on the PSTN). |
+| `agc` | `narrowband` plus an automatic gain control model at 8 kHz. |
+| `phone` | `narrowband`, then the AGC model, then G.711 mu-law: the realistic default for comparison. |
+
+`noise=<snr_db>` adds deterministic pseudo-random noise before the channel (background noise at
+the handset), `white` (the default) or `pink`, from a fixed seed (`seed=<n>` to change it). The
+SNR is the active level of the clean audio (the mean power of its 20 ms blocks within 40 dB of
+the loudest one, a simple stand-in for the ITU-T P.56 active speech level) over the noise
+power. Silent audio gets no noise. Noise alone is `--phone noise=20`.
+
+The AGC is a **model, not a measurement**: real handset and network AGC time constants are not
+published. It measures the level in 10 ms blocks, aims at -20 dBFS (RMS), lets the gain fall
+with a 10 ms time constant and rise with a 500 ms one, limits it to +24 dB (and -24 dB), and
+holds it during blocks below -50 dBFS so pauses and line noise are never boosted. Its effect on
+the results says how much a cue depends on absolute level, not how a given network behaves.
+
+Every step is deterministic (the same input and profile give the same samples on the same
+platform) and implemented in plain Rust inside `magpie-cli` (the G.711 tables are written from
+the ITU-T description).
+
+Limits:
+
+- no lossy speech codec yet: AMR-NB, GSM 06.10 and Opus change formants, jitter, shimmer and
+  spectral shape much more than G.711 does (see `research/telephone-robustness.md`), so a run
+  with `phone` is a best case for a mobile call;
+- no packet loss or concealment, no discontinuous transmission or comfort noise, no echo, no
+  handset or line frequency response beyond the band edges (no IRS or MSIN filter shape);
+- only mu-law, not A-law (the two differ little for these cues);
+- audio that is already 8 kHz is upsampled by the WAV reader and then narrowband filtered again,
+  which is harmless but not a second real channel.
+
+Permissively licensed options for later, from the research note: Opus narrowband through
+libopus (BSD-3-Clause) and the `opus` crate (MIT or Apache-2.0); AMR-NB through opencore-amr
+(Apache-2.0); GSM 06.10 through libgsm (a permissive notice); resampling through the `rubato`
+crate (MIT or Apache-2.0); AGC through WebRTC audio processing (BSD-3-Clause, the
+`webrtc-audio-processing` crate). Each would sit behind an optional cargo feature so the default
+build stays pure Rust. The ITU-T STL tools (a copyleft-style licence), FFmpeg builds with
+opencore and SoX are usable only as external tools, never vendored.
 
 ## Validating the call score
 
