@@ -9,8 +9,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod fuzzy;
 pub mod score;
 
+pub use fuzzy::{Engine as FuzzyEngine, Outcome as FuzzyOutcome};
 pub use score::{call_score, Band, CallScore, Config, Reading, ScoreBuilder, Step, VocalEvents};
 
 /// The library version, from Cargo.
