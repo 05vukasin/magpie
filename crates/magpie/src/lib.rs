@@ -38,6 +38,7 @@ pub mod engine;
 pub mod events;
 pub mod frame;
 pub mod fuzzy;
+pub mod modulation;
 pub mod pitch;
 pub mod score;
 pub mod spectrum;
