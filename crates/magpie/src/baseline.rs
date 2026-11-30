@@ -1,0 +1,482 @@
+//! Per-speaker robust running baseline for any scalar cue.
+//!
+//! Affect is read as a change relative to the same speaker earlier in the call, so every cue
+//! (f0 in semitones, level, alpha, CPPS, ...) needs that speaker's typical value and spread.
+//!
+//! # Estimator
+//!
+//! A fixed-size histogram over a range chosen per cue (values outside are counted in the edge
+//! bins). The median is the interpolated 50 % point of the histogram; the MAD (median absolute
+//! deviation) is found by bisection on the interpolated CDF: the smallest `d` with half of the
+//! mass inside `median +- d`. Both are recomputed after every accepted value, in `O(bins)`,
+//! so queries are free. The precision is a fraction of a bin (the defaults use 0.25 st or
+//! 0.5 dB bins). Memory is `8 * bins` bytes plus about 100 bytes: 1.9 KB for the 240 bins of
+//! [`BaselineConfig::SEMITONES`]. A P2 quantile estimator would use less memory but cannot
+//! give the MAD without a second pass, and its result depends on the arrival order in ways
+//! that are harder to explain.
+//!
+//! To follow slow drift, all counts are halved once the total reaches
+//! [`BaselineConfig::halve_at`] (30 000 values, five minutes of voiced frames): an exponential
+//! forgetting in steps.
+//!
+//! # Warm-up and freezing
+//!
+//! No deviation is reported before [`BaselineConfig::warmup`] values have been accepted
+//! ([`WARMUP`] = 1000, 10 s of voiced 10 ms frames, research/arousal-stress.md after Arantes
+//! et al.): the caller must treat that as "unknown", never as "no change". [`Baseline::freeze`]
+//! stops updates (deviations are still reported) so a distressed episode is not absorbed into
+//! the baseline; [`Baseline::unfreeze`] resumes them.
+//!
+//! # Deviations
+//!
+//! [`Baseline::diff`] gives `x - median` in the cue's own unit (semitones, dB), the natural
+//! form for f0 and level. [`Baseline::z`] gives the robust z,
+//! `(x - median) / (1.4826 * max(MAD, mad_floor))`, for unitless cues.
+
+// DSP code: sample counts, bin indices and lags (all far below 2^23, so exact in f32) are cast
+// to floats, f64 accumulators are narrowed to f32 outputs on purpose, and non-negative, clamped
+// floats are cast back to indices. These casts are the arithmetic, not accidents.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
+use crate::frame::FrameFeatures;
+
+/// Values a baseline needs before it reports deviations (10 s of voiced 10 ms frames).
+pub const WARMUP: u32 = 1000;
+/// Total count at which all counts are halved.
+pub const HALVE_AT: u32 = 30_000;
+/// Scale from MAD to a standard deviation for normal data.
+pub const MAD_SCALE: f64 = 1.4826;
+/// Most bins a histogram may have.
+pub const MAX_BINS: usize = 8192;
+
+/// Range, resolution and policy of one baseline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaselineConfig {
+    /// Lower edge of the histogram.
+    pub lo: f32,
+    /// Upper edge of the histogram.
+    pub hi: f32,
+    /// Bin width (the number of bins is `ceil((hi - lo) / bin_width)`, at most [`MAX_BINS`]).
+    pub bin_width: f32,
+    /// See [`WARMUP`].
+    pub warmup: u32,
+    /// Smallest MAD used in [`Baseline::z`] (in the cue's unit).
+    pub mad_floor: f32,
+    /// See [`HALVE_AT`].
+    pub halve_at: u32,
+}
+
+impl BaselineConfig {
+    /// A generic range, -50 to 50 in steps of 0.25.
+    pub const DEFAULT: BaselineConfig = BaselineConfig {
+        lo: -50.0,
+        hi: 50.0,
+        bin_width: 0.25,
+        warmup: WARMUP,
+        mad_floor: 0.1,
+        halve_at: HALVE_AT,
+    };
+    /// f0 in semitones re 100 Hz: -24 to 36 st (25 to 800 Hz), 0.25 st bins, MAD floor 1 st
+    /// (research/arousal-stress.md).
+    pub const SEMITONES: BaselineConfig = BaselineConfig {
+        lo: -24.0,
+        hi: 36.0,
+        bin_width: 0.25,
+        warmup: WARMUP,
+        mad_floor: 1.0,
+        halve_at: HALVE_AT,
+    };
+    /// Levels in dBFS: -100 to 0 dB, 0.5 dB bins, MAD floor 1 dB.
+    pub const DBFS: BaselineConfig = BaselineConfig {
+        lo: -100.0,
+        hi: 0.0,
+        bin_width: 0.5,
+        warmup: WARMUP,
+        mad_floor: 1.0,
+        halve_at: HALVE_AT,
+    };
+    /// Level ratios in dB (alpha, Hammarberg): -30 to 60 dB, 0.5 dB bins, MAD floor 0.5 dB.
+    pub const RATIO_DB: BaselineConfig = BaselineConfig {
+        lo: -30.0,
+        hi: 60.0,
+        bin_width: 0.5,
+        warmup: WARMUP,
+        mad_floor: 0.5,
+        halve_at: HALVE_AT,
+    };
+    /// Spectral tilt in dB per kHz: -40 to 20, 0.25 bins, MAD floor 0.5.
+    pub const TILT: BaselineConfig = BaselineConfig {
+        lo: -40.0,
+        hi: 20.0,
+        bin_width: 0.25,
+        warmup: WARMUP,
+        mad_floor: 0.5,
+        halve_at: HALVE_AT,
+    };
+    /// CPPS in dB: -5 to 35 dB, 0.25 dB bins, MAD floor 0.5 dB.
+    pub const CPPS: BaselineConfig = BaselineConfig {
+        lo: -5.0,
+        hi: 35.0,
+        bin_width: 0.25,
+        warmup: WARMUP,
+        mad_floor: 0.5,
+        halve_at: HALVE_AT,
+    };
+}
+
+impl Default for BaselineConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// How a deviation from the baseline is expressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deviation {
+    /// `x - median`, in the cue's unit.
+    Diff,
+    /// Robust z.
+    Z,
+}
+
+/// Robust running median and MAD of one scalar cue, bounded memory.
+#[derive(Debug, Clone)]
+pub struct Baseline {
+    lo: f64,
+    width: f64,
+    warmup: u32,
+    mad_floor: f64,
+    halve_at: u32,
+    counts: Vec<u32>,
+    prefix: Vec<u32>,
+    total: u32,
+    updates: u64,
+    frozen: bool,
+    median: f64,
+    mad: f64,
+}
+
+impl Baseline {
+    /// A baseline with the given range and policy; an invalid range or width falls back to
+    /// [`BaselineConfig::DEFAULT`]'s, and the bins are capped at [`MAX_BINS`].
+    pub fn new(cfg: BaselineConfig) -> Self {
+        let ok = cfg.lo.is_finite()
+            && cfg.hi.is_finite()
+            && cfg.hi > cfg.lo
+            && cfg.bin_width.is_finite()
+            && cfg.bin_width > 0.0;
+        let (lo, hi, w) = if ok {
+            (
+                f64::from(cfg.lo),
+                f64::from(cfg.hi),
+                f64::from(cfg.bin_width),
+            )
+        } else {
+            let d = BaselineConfig::DEFAULT;
+            (f64::from(d.lo), f64::from(d.hi), f64::from(d.bin_width))
+        };
+        let bins = (((hi - lo) / w).ceil() as usize).clamp(2, MAX_BINS);
+        let width = (hi - lo) / bins as f64;
+        let mad_floor = if cfg.mad_floor.is_finite() && cfg.mad_floor > 0.0 {
+            f64::from(cfg.mad_floor)
+        } else {
+            1e-6
+        };
+        Self {
+            lo,
+            width,
+            warmup: cfg.warmup,
+            mad_floor,
+            halve_at: cfg.halve_at.clamp(2, 1 << 30),
+            counts: vec![0; bins],
+            prefix: vec![0; bins + 1],
+            total: 0,
+            updates: 0,
+            frozen: false,
+            median: lo,
+            mad: 0.0,
+        }
+    }
+
+    /// Adds a value unless frozen or non-finite; returns whether it was accepted.
+    pub fn push(&mut self, x: f32) -> bool {
+        if self.frozen || !x.is_finite() {
+            return false;
+        }
+        let t = (f64::from(x) - self.lo) / self.width;
+        let last = self.counts.len() - 1;
+        let b = if t <= 0.0 {
+            0
+        } else {
+            (t.floor() as usize).min(last)
+        };
+        self.counts[b] += 1;
+        self.total += 1;
+        self.updates += 1;
+        if self.total >= self.halve_at {
+            let mut total = 0u32;
+            for c in &mut self.counts {
+                *c >>= 1;
+                total += *c;
+            }
+            self.total = total;
+        }
+        self.refresh();
+        true
+    }
+
+    fn refresh(&mut self) {
+        let mut acc = 0u32;
+        self.prefix[0] = 0;
+        for (i, &c) in self.counts.iter().enumerate() {
+            acc += c;
+            self.prefix[i + 1] = acc;
+        }
+        if self.total == 0 {
+            self.median = self.lo;
+            self.mad = 0.0;
+            return;
+        }
+        self.median = self.quantile(0.5);
+        let half = f64::from(self.total) / 2.0;
+        let (mut a, mut b) = (0f64, self.width * self.counts.len() as f64);
+        for _ in 0..48 {
+            let mid = f64::midpoint(a, b);
+            if self.cdf(self.median + mid) - self.cdf(self.median - mid) >= half {
+                b = mid;
+            } else {
+                a = mid;
+            }
+        }
+        self.mad = b;
+    }
+
+    /// Interpolated count of values below `x`.
+    fn cdf(&self, x: f64) -> f64 {
+        let n = self.counts.len();
+        let t = (x - self.lo) / self.width;
+        if t.is_nan() || t <= 0.0 {
+            return 0.0;
+        }
+        if t >= n as f64 {
+            return f64::from(self.total);
+        }
+        let b = (t.floor() as usize).min(n - 1);
+        f64::from(self.prefix[b]) + f64::from(self.counts[b]) * (t - b as f64)
+    }
+
+    /// Interpolated quantile `q` (0 to 1) of the histogram.
+    fn quantile(&self, q: f64) -> f64 {
+        let r = q * f64::from(self.total);
+        for (b, &c) in self.counts.iter().enumerate() {
+            if c > 0 && f64::from(self.prefix[b + 1]) >= r {
+                let frac = ((r - f64::from(self.prefix[b])) / f64::from(c)).clamp(0.0, 1.0);
+                return self.lo + (b as f64 + frac) * self.width;
+            }
+        }
+        self.lo + self.width * self.counts.len() as f64
+    }
+
+    /// Median of the values held, `None` when empty.
+    pub fn median(&self) -> Option<f32> {
+        (self.total > 0).then_some(self.median as f32)
+    }
+
+    /// MAD of the values held (without the 1.4826 scale), `None` when empty.
+    pub fn mad(&self) -> Option<f32> {
+        (self.total > 0).then_some(self.mad as f32)
+    }
+
+    /// Whether the warm-up is over (deviations are reported).
+    pub fn is_warm(&self) -> bool {
+        self.updates >= u64::from(self.warmup) && self.total > 0
+    }
+
+    /// Values accepted since construction or [`Baseline::reset`].
+    pub fn updates(&self) -> u64 {
+        self.updates
+    }
+
+    /// `x - median`, after the warm-up.
+    pub fn diff(&self, x: f32) -> Option<f32> {
+        (self.is_warm() && x.is_finite()).then_some((f64::from(x) - self.median) as f32)
+    }
+
+    /// Robust z of `x`, after the warm-up.
+    pub fn z(&self, x: f32) -> Option<f32> {
+        let scale = MAD_SCALE * self.mad.max(self.mad_floor);
+        (self.is_warm() && x.is_finite()).then(|| ((f64::from(x) - self.median) / scale) as f32)
+    }
+
+    /// [`Baseline::diff`] or [`Baseline::z`].
+    pub fn deviation(&self, x: f32, kind: Deviation) -> Option<f32> {
+        match kind {
+            Deviation::Diff => self.diff(x),
+            Deviation::Z => self.z(x),
+        }
+    }
+
+    /// Stops updates: pushes are ignored until [`Baseline::unfreeze`].
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+    }
+
+    /// Resumes updates.
+    pub fn unfreeze(&mut self) {
+        self.frozen = false;
+    }
+
+    /// Whether updates are stopped.
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Forgets every value (the frozen state is kept).
+    pub fn reset(&mut self) {
+        self.counts.iter_mut().for_each(|c| *c = 0);
+        self.total = 0;
+        self.updates = 0;
+        self.refresh();
+    }
+
+    /// Bytes held by this baseline (struct plus histogram).
+    pub fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + 4 * (self.counts.len() + self.prefix.len())
+    }
+}
+
+/// Deviations of one frame from a speaker's baselines; `None` before the warm-up or when the
+/// cue is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CueDeviations {
+    /// f0 minus the speaker's median, semitones (voiced frames).
+    pub f0_st: Option<f32>,
+    /// Level minus the speaker's median voiced level, dB.
+    pub db: Option<f32>,
+    /// Alpha ratio minus the median, dB.
+    pub alpha: Option<f32>,
+    /// Hammarberg index minus the median, dB.
+    pub hammarberg: Option<f32>,
+    /// Robust z of the tilt.
+    pub tilt_z: Option<f32>,
+    /// Robust z of the CPPS (voiced frames).
+    pub cpps_z: Option<f32>,
+}
+
+/// The baselines of one speaker for the main front-end cues, fed with voiced frames only.
+/// Memory: about 10 KB with the default ranges.
+#[derive(Debug, Clone)]
+pub struct SpeakerBaseline {
+    /// f0, semitones.
+    pub f0_st: Baseline,
+    /// Level, dBFS.
+    pub db: Baseline,
+    /// Alpha ratio, dB.
+    pub alpha: Baseline,
+    /// Hammarberg index, dB.
+    pub hammarberg: Baseline,
+    /// Tilt, dB per kHz.
+    pub tilt: Baseline,
+    /// CPPS, dB.
+    pub cpps: Baseline,
+}
+
+impl Default for SpeakerBaseline {
+    fn default() -> Self {
+        Self::new(WARMUP)
+    }
+}
+
+impl SpeakerBaseline {
+    /// Baselines with the default ranges and the given warm-up (in voiced frames).
+    pub fn new(warmup: u32) -> Self {
+        let w = |c: BaselineConfig| Baseline::new(BaselineConfig { warmup, ..c });
+        Self {
+            f0_st: w(BaselineConfig::SEMITONES),
+            db: w(BaselineConfig::DBFS),
+            alpha: w(BaselineConfig::RATIO_DB),
+            hammarberg: w(BaselineConfig::RATIO_DB),
+            tilt: w(BaselineConfig::TILT),
+            cpps: w(BaselineConfig::CPPS),
+        }
+    }
+
+    /// Learns from a frame if it is voiced (ignored while frozen).
+    pub fn update(&mut self, f: &FrameFeatures) {
+        if !f.voiced {
+            return;
+        }
+        if let Some(st) = f.f0_st {
+            self.f0_st.push(st);
+        }
+        self.db.push(f.db);
+        self.alpha.push(f.alpha);
+        self.hammarberg.push(f.hammarberg);
+        self.tilt.push(f.tilt);
+        if let Some(c) = f.cpps {
+            self.cpps.push(c);
+        }
+    }
+
+    /// Deviations of a frame (level and spectral cues on every frame, f0 and CPPS when voiced).
+    pub fn deviations(&self, f: &FrameFeatures) -> CueDeviations {
+        CueDeviations {
+            f0_st: f.f0_st.and_then(|v| self.f0_st.diff(v)),
+            db: self.db.diff(f.db),
+            alpha: self.alpha.diff(f.alpha),
+            hammarberg: self.hammarberg.diff(f.hammarberg),
+            tilt_z: self.tilt.z(f.tilt),
+            cpps_z: f.cpps.and_then(|v| self.cpps.z(v)),
+        }
+    }
+
+    /// Whether the f0 baseline (the anchor cue) has finished its warm-up.
+    pub fn is_warm(&self) -> bool {
+        self.f0_st.is_warm()
+    }
+
+    /// Freezes every cue (call when a distressed episode starts).
+    pub fn freeze(&mut self) {
+        for b in self.all_mut() {
+            b.freeze();
+        }
+    }
+
+    /// Unfreezes every cue.
+    pub fn unfreeze(&mut self) {
+        for b in self.all_mut() {
+            b.unfreeze();
+        }
+    }
+
+    /// Bytes held by all the baselines.
+    pub fn memory_bytes(&self) -> usize {
+        [
+            &self.f0_st,
+            &self.db,
+            &self.alpha,
+            &self.hammarberg,
+            &self.tilt,
+            &self.cpps,
+        ]
+        .iter()
+        .map(|b| b.memory_bytes())
+        .sum()
+    }
+
+    fn all_mut(&mut self) -> [&mut Baseline; 6] {
+        [
+            &mut self.f0_st,
+            &mut self.db,
+            &mut self.alpha,
+            &mut self.hammarberg,
+            &mut self.tilt,
+            &mut self.cpps,
+        ]
+    }
+}

@@ -1,0 +1,70 @@
+# Changelog
+
+All notable changes to magpie are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/); before 1.0, minor versions may break the API.
+
+## [Unreleased]
+
+### Changed
+
+- **Repository conventions**: crates live under `crates/` (`crates/magpie`, package
+  `magpie-affect`, imported as `magpie`; `crates/magpie-cli`). Edition 2024, resolver 3, the
+  compiler pinned in `rust-toolchain.toml` (1.100.0). Workspace lints: `unsafe_code` denied,
+  `missing_docs` and clippy `all` + `pedantic` warned, CI fails on any warning. Release,
+  profiling and fuzz profiles. `Makefile` (`check`, `fmt`, `lint`, `test`, `deny`, `bench`),
+  `deny.toml` (permissive licences only) and a cargo-deny CI job. Documentation in `docs/`,
+  a README per crate and a crate-level example that runs as a doctest. No numeric change.
+
+### Added
+
+- **Streaming engine** (`engine`): `Engine::push(speaker, samples, t_ms, on_frame)` runs, per
+  speaker, the prosody front end and the envelope modulation analysis on the same samples,
+  joins their hops by index, runs the vocal event detectors with both, tracks the speaking
+  rate, learns the speaker's baselines (frozen while stress is high or an event is active),
+  applies the deviation rules every step (100 ms by default), tracks stress and arousal with
+  Kalman filters and builds the call score. `Frame` carries stress, band, arousal, the cue
+  deviations (`Cues`, now with `rate_dev_z` and `syllable_hz`), event scores and fired rules.
+  The articulation rate is compared in log with a per-speaker rate baseline and feeds
+  `rate_dev_z`, so the rate rules (D7, D10, D12, D13, D15) can fire. Output independent of
+  chunk size, deterministic, no allocation per 10 ms frame, about 115 KB per speaker.
+- **Command line** (`magpie-cli`): `analyze` runs the engine on one WAV file (16-bit PCM or
+  32-bit float, 16 or 8 kHz, optional speaker turns, text or JSON lines); `eval` runs the
+  evaluation harness on labelled calls with oracle speaker turns.
+- **Vocal events** (`events`): per-frame detectors for shouting, screaming and possibly
+  restricted speech (whisper, hushed voice) relative to the speaker's baseline, with
+  persistence; `EventDetector::push_with` also takes the envelope modulation features of the
+  same hop for the crying, laughing and screaming cues.
+- **Envelope modulation** (`modulation`): `ModulationAnalyzer` emits one `ModFeatures` per
+  10 ms hop, aligned with the prosody front end: roughness (30 to 150 Hz envelope modulation,
+  f0 beating excluded when f0 is given), syllabic rate, strength and regularity (2 to 8 Hz),
+  breathing rate and strength (0.3 to 1.5 Hz) and loud bursts over 4 s. No allocation after
+  construction.
+- **Speaking rate** (`rate`): `RateTracker` counts syllable nuclei (voiced peaks of the
+  smoothed frame level with 2 dB dips, after de Jong and Wempe 2009) and reports speech rate,
+  articulation rate and pause statistics over a 4 s window. No allocation after construction.
+- **Prosody front end** (#3): a streaming framer (output independent of how the samples are
+  chunked), YIN pitch with voicing and frame-level jitter, frame level, short-term loudness,
+  shimmer and causal pause detection, phone-band spectral shape (tilt, alpha ratio,
+  Hammarberg index, HF ratio, flatness, centroid, roll-off) and CPPS with a hand-written FFT,
+  and a robust per-speaker running baseline (histogram median and MAD, warm-up, freeze). One
+  `FrameFeatures` every 10 ms, 24 ms latency. 16 tests on synthetic signals.
+- **Fuzzy stress rules** (#3): a Mamdani engine with the `rule!` macro, the list of fired
+  rules with their strength and an uncertainty band. Two rule bases: `legacy` (the reference
+  rules, same numbers) and `deviation` (the default: cues relative to the speaker's own
+  baseline; thresholds are first guesses until the eval harness exists). Possibly restricted
+  speech (whispering, very quiet) is reported as `constrained` and never read as calm. 26
+  tests.
+- **Trackers** (#3): a random-walk Kalman filter, a Dirichlet tracker for category mixes
+  (const generic, `f64` evidence) and a Beta tracker for yes/no events. Invalid input is
+  ignored, nothing allocates after construction. 17 tests.
+- **Call severity** (#2): episodes per speaker with hysteresis, merging and minimum durations,
+  intensity from the worst seconds, confirmation on the lower edge of the uncertainty band,
+  noisy-OR combination, floors for crying, screaming and yelling, a plain-language band and
+  reasons with times. `call_score` for a whole call, `ScoreBuilder` for a live score. Every
+  reference test with the same numbers, plus edge cases.
+- **Research notes** (#2): `research/`, one note per cue (arousal and stress, crying,
+  laughing, screaming, shouting, speaking rate and pauses, voice activity, voice changes,
+  voice quality, whispering) with sources and licences.
+- **Skeleton** (#1): the Cargo workspace, the README with the philosophy, a CLI stub,
+  placeholders for `plugins/`, `train/` and `eval/`, and CI (fmt, clippy, test).

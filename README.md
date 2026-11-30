@@ -3,7 +3,9 @@
 Deterministic vocal affect: stress, emotion cues, vocal events and call severity from speech,
 with as little neural network as possible.
 
-> Status: skeleton. Nothing here is usable yet; modules arrive one pull request at a time.
+> Status: early. The prosody front end, per-speaker baselines, trackers, fuzzy stress rules and
+> call severity exist and are tested; the engine that wires them together, the vocal event
+> detectors and the evaluation harness come next. Not ready for production use.
 
 ## Philosophy
 
@@ -43,16 +45,52 @@ with as little neural network as possible.
    of state per speaker; every change is measured for speed (ms per second of audio), peak memory
    and accuracy.
 
-## Layout (planned)
+## Layout
 
 | Path | What |
 |------|------|
-| `magpie/` | core library (package `magpie-affect`, imported as `magpie`) |
-| `magpie-cli/` | `analyze` a WAV file to JSON, `eval` against labelled recordings |
-| `plugins/` | optional model plugins behind cargo features (off by default) |
-| `train/` | scripts for tiny heads, clean data only |
+| `crates/magpie/` | core library (package `magpie-affect`, imported as `magpie`) |
+| `crates/magpie-cli/` | `analyze` a WAV file to JSON, `eval` against labelled recordings (planned) |
+| `docs/` | introduction, concepts, architecture, development, evaluation, performance |
+| `plugins/` | optional model plugins behind cargo features (off by default, planned) |
+| `train/` | scripts for tiny heads, clean data only (planned) |
 | `eval/` | evaluation harness documentation |
 | `research/` | per-cue notes: smallest existing models, licences, acoustic drivers, sources |
+
+## How good is it?
+
+Not measured yet. The ported parts reproduce the reference implementation's numbers, and the
+front end behaves as expected on synthetic signals, but that is correctness, not accuracy on
+real speech. The evaluation harness is the next piece of work; accuracy numbers will be
+published in [docs/evaluation.md](docs/evaluation.md) with the corpus and commit they were
+measured on.
+
+## How fast?
+
+The prosody front end (pitch, energy, pauses, spectral shape, CPPS) runs at 6.2 ms per second
+of audio, 62 us per 10 ms frame, with a peak resident memory of 6.6 MB, single thread on a
+4-core server (release build, 60 s of synthetic voiced audio). Details and how to reproduce:
+[docs/performance.md](docs/performance.md).
+
+## Build
+
+Rust 1.100.0 (pinned in `rust-toolchain.toml`, installed automatically by rustup). No
+dependencies.
+
+```sh
+make check   # cargo fmt --check, clippy -D warnings, tests
+make bench   # speed of the prosody front end
+```
+
+## Documentation
+
+- [docs/introduction.md](docs/introduction.md): what magpie is and its state today
+- [docs/concepts.md](docs/concepts.md): baseline-relative cues, trackers, fuzzy rules, episodes
+- [docs/architecture.md](docs/architecture.md): modules and data flow
+- [docs/development.md](docs/development.md): make targets, lints, conventions
+- [docs/evaluation.md](docs/evaluation.md) and [docs/performance.md](docs/performance.md)
+- [CHANGELOG.md](CHANGELOG.md)
+- API documentation: `cargo doc --open -p magpie-affect`
 
 ## Not for
 
