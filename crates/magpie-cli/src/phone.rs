@@ -471,6 +471,10 @@ pub fn resample_taps() -> Vec<f64> {
 /// Halves the rate of `x` (16 kHz to 8 kHz): the centred resampling low-pass (samples outside
 /// `x` count as zero), then every second sample from the first. The output has
 /// `ceil(len / 2)` samples.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "x, h, n, m, i follow the FIR formula"
+)]
 pub fn decimate_2(x: &[f32]) -> Vec<f32> {
     let h = resample_taps();
     let centre = h.len() / 2;
