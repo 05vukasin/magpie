@@ -9,9 +9,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod fuzzy;
 pub mod score;
 pub mod track;
 
+pub use fuzzy::{Engine as FuzzyEngine, Outcome as FuzzyOutcome};
 pub use score::{call_score, Band, CallScore, Config, Reading, ScoreBuilder, Step, VocalEvents};
 pub use track::{
     Beta, BetaConfig, Dirichlet, DirichletConfig, EmotionTracker, Kalman, KalmanConfig,
