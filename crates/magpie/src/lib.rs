@@ -34,6 +34,8 @@
 
 pub mod baseline;
 pub mod energy;
+pub mod engine;
+pub mod events;
 pub mod frame;
 pub mod fuzzy;
 pub mod pitch;
