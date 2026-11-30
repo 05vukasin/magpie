@@ -14,56 +14,11 @@
 //! 512-sample window make the pitch frame `512 + 267 + 1 = 780` samples (48.75 ms).
 //!
 //! On phone audio the fundamental itself is attenuated below 300 Hz, but the harmonics keep
-//! the period, which is what YIN measures. What the missing fundamental does cause is octave
-//! errors, mostly doubling: when the odd harmonics are weak (a first formant on the second
-//! harmonic, say), the signal looks nearly periodic at half the period, and the first YIN dip
-//! is there. The octave checks below correct them.
+//! the period, which is what YIN measures.
 //!
 //! The difference function is computed four lags at a time and only as far as the search
 //! needs: on a voiced frame the first dip below the threshold ends it (about a third of the
 //! lags at 180 Hz), with exactly the result of computing every lag first.
-//!
-//! # Octave checks
-//!
-//! On a voiced frame, after YIN picked the lag `tau`, two cheap checks (engineering defaults,
-//! not fitted to data; see [`OctaveConfig`]) may move f0 by one octave. They never change the
-//! voicing decision, the voicing probability or the aperiodicity, which stay those of the YIN
-//! pick, and they only move f0 to a value inside the f0 range.
-//!
-//! The support of a lag is its normalised difference `nd(L) = d(L) / (e(0) + e(L))`, where
-//! `e(L)` is the energy of the window starting at `L`: 0 for a lag that is a period, 1 for
-//! uncorrelated windows, 2 for opposite ones. It is measured on a copy of the frame low-passed
-//! by the binomial filter `[1, 3, 3, 1] / 8` (-3 dB near 2.4 kHz, -6 dB at 3.4 kHz, zero at
-//! 8 kHz), as the minimum of a parabola through the best of four lags around `L`. Without the
-//! low-pass, harmonics above 4 kHz make `nd` at a non-integer period depend on the fractional part of the period (about
-//! 0.1 on a flat spectrum), more than the effects the checks look for. The cumulative mean
-//! normalised form of YIN is not used, because it needs every lag up to `2 tau` and the search
-//! usually stops near `tau`.
-//!
-//! 1. Octave down (`2 tau`, half the f0): taken when `nd(2 tau) <= 0.5 nd(tau)` and
-//!    `nd(tau) - nd(2 tau) >= 0.03`. A frame that is periodic at `tau` is periodic at `2 tau`
-//!    too, so the two values are then about equal (slightly worse at `2 tau` with drift); a
-//!    clearly better `2 tau` means real energy in the odd harmonics of the lower f0 (0.03 is
-//!    odd harmonics carrying about 1.5 % of the power).
-//! 2. Otherwise octave up (`tau / 2`, twice the f0): taken when `nd(tau / 2) <= nd(tau) +
-//!    0.02`, that is when half the lag explains the frame as well (YIN's own rule, shortest
-//!    period first, made robust to the fractional-period effect that let the first dip land on
-//!    `2 T` on wideband audio with strong high harmonics). It is only evaluated when the YIN
-//!    `cmnd` near `tau / 2` is below 0.5 (on a frame whose period is `tau` it is about 1 or
-//!    more), so most frames skip it.
-//!
-//! Then a continuity term, per stream: the median of the f0 of the last five voiced frames
-//! (after the octave checks, before this term; forgotten after ten unvoiced frames in a row).
-//! When the frame's f0 is 1.6 to 2.5 times that median (or 0.4 to 0.625 times it) and the lag
-//! of the other octave is supported about as well (`nd` at most 0.1 above), the other octave
-//! is reported instead. One- to three-frame octave jumps are therefore suppressed, while a jump
-//! that lasts is followed from its fourth frame (a 30 ms delay at a 10 ms hop), as soon as it
-//! holds the majority of the median. A jump back to the median's octave is never delayed.
-//!
-//! Extra cost on a voiced frame: the low-pass of the frame, two blocks of four lags of the
-//! difference function (three when the octave-up check runs, one below 120 Hz) and a few sums,
-//! about 6 000 to 8 000 multiply-adds against about 47 000 for the YIN search at 180 Hz.
-//! Unvoiced frames cost nothing more. Nothing is allocated per frame.
 //!
 //! # Voicing
 //!
@@ -107,26 +62,6 @@ pub const MAX_APERIODICITY: f32 = 0.35;
 pub const MIN_DB: f32 = -60.0;
 /// Reference of the semitone scale, Hz.
 pub const ST_REF_HZ: f32 = 100.0;
-
-/// Octave down: largest ratio `nd(2 tau) / nd(tau)` (see the module docs).
-pub const OCTAVE_DOWN_RATIO: f32 = 0.5;
-/// Octave down: smallest gain `nd(tau) - nd(2 tau)`.
-pub const OCTAVE_DOWN_MARGIN: f32 = 0.03;
-/// Octave up: largest excess `nd(tau / 2) - nd(tau)`.
-pub const OCTAVE_UP_MARGIN: f32 = 0.02;
-/// Octave up is only evaluated when the YIN `cmnd` near `tau / 2` is below this.
-pub const OCTAVE_UP_GATE: f32 = 0.5;
-/// Continuity: the other octave is reported when its `nd` is at most this above the frame's.
-pub const OCTAVE_HOLD_MARGIN: f32 = 0.1;
-/// Continuity: ratios to the recent median that count as an octave jump, `lo..=hi` (and
-/// their inverses for a jump down).
-pub const OCTAVE_JUMP_RATIO: (f32, f32) = (1.6, 2.5);
-/// Continuity: voiced frames in the median.
-pub const CONTINUITY_FRAMES: usize = 5;
-/// Continuity: voiced frames needed before the median is used.
-pub const CONTINUITY_MIN_FRAMES: usize = 3;
-/// Continuity: unvoiced frames in a row after which the recent f0 values are forgotten.
-pub const CONTINUITY_RESET_FRAMES: u32 = 10;
 
 /// f0 in semitones re 100 Hz.
 pub fn hz_to_st(hz: f32) -> f32 {
@@ -173,59 +108,12 @@ impl Default for PitchConfig {
     }
 }
 
-/// Settings of the octave checks and of the continuity term (see the module docs);
-/// [`OctaveConfig::default`] holds the module constants, [`OctaveConfig::OFF`] gives plain YIN.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct OctaveConfig {
-    /// Run the octave down and up checks.
-    pub check: bool,
-    /// Run the continuity term.
-    pub continuity: bool,
-    /// See [`OCTAVE_DOWN_RATIO`].
-    pub down_ratio: f32,
-    /// See [`OCTAVE_DOWN_MARGIN`].
-    pub down_margin: f32,
-    /// See [`OCTAVE_UP_MARGIN`].
-    pub up_margin: f32,
-    /// See [`OCTAVE_UP_GATE`].
-    pub up_gate: f32,
-    /// See [`OCTAVE_HOLD_MARGIN`].
-    pub hold_margin: f32,
-}
-
-impl OctaveConfig {
-    /// The module constants, usable in `const` context.
-    pub const DEFAULT: OctaveConfig = OctaveConfig {
-        check: true,
-        continuity: true,
-        down_ratio: OCTAVE_DOWN_RATIO,
-        down_margin: OCTAVE_DOWN_MARGIN,
-        up_margin: OCTAVE_UP_MARGIN,
-        up_gate: OCTAVE_UP_GATE,
-        hold_margin: OCTAVE_HOLD_MARGIN,
-    };
-
-    /// No octave check and no continuity: the YIN pick as it is.
-    pub const OFF: OctaveConfig = OctaveConfig {
-        check: false,
-        continuity: false,
-        ..Self::DEFAULT
-    };
-}
-
-impl Default for OctaveConfig {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
 /// The pitch reading of one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PitchFrame {
     /// f0 in Hz when the frame is voiced.
     pub f0_hz: Option<f32>,
-    /// The YIN estimate whether voiced or not, Hz (0 when the frame was not analysed); on a
-    /// voiced frame it is the f0 after the octave checks and the continuity term.
+    /// The YIN estimate whether voiced or not, Hz (0 when the frame was not analysed).
     pub candidate_hz: f32,
     /// Voiced decision.
     pub voiced: bool,
@@ -440,86 +328,8 @@ pub fn yin(
     Some(((k + min_tau) as f32 + shift, ap.max(0.0), interior))
 }
 
-/// Taps of the low-pass applied before the octave checks.
-const LP_TAPS: usize = 4;
-
-/// The binomial low-pass `[1, 3, 3, 1] / 8` of `src` into `dst` (`src.len() - 3` values).
-fn low_pass(src: &[f32], dst: &mut [f32]) {
-    for (out, w) in dst.iter_mut().zip(src.windows(LP_TAPS)) {
-        *out = 0.125 * (w[0] + w[3]) + 0.375 * (w[1] + w[2]);
-    }
-}
-
-/// Vertex of the parabola through three equally spaced points around the middle one: (shift
-/// of the vertex from the middle point, value there), or (0, middle value) when the points are
-/// collinear or the vertex lies beyond the outer points.
-fn parabola([left, mid, right]: [f32; 3]) -> (f32, f32) {
-    let den = left - 2.0 * mid + right;
-    if den.abs() > 1e-12 {
-        let shift = 0.5 * (left - right) / den;
-        if shift.abs() <= 1.0 {
-            return (shift, mid - 0.25 * (left - right) * shift);
-        }
-    }
-    (0.0, mid)
-}
-
-/// The support of a lag for the octave checks: the normalised difference on the low-passed
-/// frame (see the module docs).
-struct Support<'a> {
-    /// The low-passed frame.
-    low: &'a [f32],
-    /// Integration window, samples.
-    win: usize,
-    /// Energy of the first window.
-    e0: f64,
-    /// Lags allowed by the f0 range, `(shortest, longest)`.
-    lags: (f32, f32),
-}
-
-impl Support<'_> {
-    /// (refined lag, normalised difference) near the lag `around`: the parabola through the
-    /// best of the four lags `floor(around) - 1 ..= floor(around) + 2` and its neighbours.
-    /// `None` when `around` is outside the allowed lags or the lags do not fit in the frame.
-    fn near(&self, around: f32) -> Option<(f32, f32)> {
-        if !(self.lags.0..=self.lags.1).contains(&around) {
-            return None;
-        }
-        let first = (around.floor() as usize)
-            .checked_sub(1)
-            .filter(|&lag| lag >= 1)?;
-        if first + LAG_BLOCK - 1 + self.win > self.low.len() {
-            return None;
-        }
-        let low = self.low;
-        let win = self.win;
-        let sq = |v: f32| f64::from(v) * f64::from(v);
-        let block = sq_diff_block(low, win, first);
-        // energy of the window at `first`, slid from the first window
-        let mut energy = self.e0;
-        for (old, new) in low[..first].iter().zip(&low[win..]) {
-            energy += sq(*new) - sq(*old);
-        }
-        let mut nd = [1f32; LAG_BLOCK];
-        for (k, (out, diff)) in nd.iter_mut().zip(block).enumerate() {
-            let den = self.e0 + energy;
-            if den > 1e-20 {
-                *out = (f64::from(diff) / den) as f32;
-            }
-            if k + 1 < LAG_BLOCK {
-                energy += sq(low[first + k + win]) - sq(low[first + k]);
-            }
-        }
-        let best = if nd[1] <= nd[2] { 1 } else { 2 };
-        let (shift, value) = parabola([nd[best - 1], nd[best], nd[best + 1]]);
-        Some(((first + best) as f32 + shift, value.max(0.0)))
-    }
-}
-
-/// Streaming YIN pitch tracker with octave checks, a continuity term and a jitter
-/// accumulator. One per stream (the continuity term keeps the recent f0 values). Allocates
-/// only in [`Pitch::new`] (two scratch vectors of `max_tau + 1` floats and one of
-/// `frame_len - 3`, about 5 KB).
+/// Streaming YIN pitch tracker with a jitter accumulator. Allocates only in [`Pitch::new`]
+/// (two scratch vectors of `max_tau + 1` floats, about 2 KB).
 #[derive(Debug, Clone)]
 pub struct Pitch {
     fmin: f32,
@@ -533,47 +343,22 @@ pub struct Pitch {
     d: Vec<f32>,
     cmnd: Vec<f32>,
     jitter: Jitter,
-    octave: OctaveConfig,
-    /// The low-passed frame of the octave checks.
-    low: Vec<f32>,
-    /// f0 of the last voiced frames (ring), before the continuity term.
-    recent: [f32; CONTINUITY_FRAMES],
-    recent_len: usize,
-    recent_next: usize,
-    unvoiced_run: u32,
 }
 
 impl Pitch {
-    /// A tracker with the given settings and the default octave checks; non-finite or
-    /// out-of-range values are replaced by the defaults or clamped (f0 range inside 20 to
-    /// 4000 Hz, window at least 32 samples).
+    /// A tracker with the given settings; non-finite or out-of-range values are replaced by
+    /// the defaults or clamped (f0 range inside 20 to 4000 Hz, window at least 32 samples).
     pub fn new(cfg: PitchConfig) -> Self {
-        Self::with_octave(cfg, OctaveConfig::DEFAULT)
-    }
-
-    /// [`Pitch::new`] with the given octave settings (non-finite values are replaced by the
-    /// defaults).
-    pub fn with_octave(cfg: PitchConfig, octave: OctaveConfig) -> Self {
         let sr = SAMPLE_RATE as f32;
         let pick = |v: f32, default: f32| if v.is_finite() { v } else { default };
-        let octave = OctaveConfig {
-            check: octave.check,
-            continuity: octave.continuity,
-            down_ratio: pick(octave.down_ratio, OCTAVE_DOWN_RATIO),
-            down_margin: pick(octave.down_margin, OCTAVE_DOWN_MARGIN),
-            up_margin: pick(octave.up_margin, OCTAVE_UP_MARGIN),
-            up_gate: pick(octave.up_gate, OCTAVE_UP_GATE),
-            hold_margin: pick(octave.hold_margin, OCTAVE_HOLD_MARGIN),
-        };
         let fmin = pick(cfg.fmin_hz, FMIN_HZ).clamp(20.0, 2000.0);
         let fmax = pick(cfg.fmax_hz, FMAX_HZ).clamp(fmin * 1.5, 4000.0);
         let min_tau = ((sr / fmax).floor() as usize).max(2);
         let max_tau = ((sr / fmin).ceil() as usize).max(min_tau + 3);
-        let win = cfg.win.clamp(32, 1 << 14);
         Self {
             fmin,
             fmax,
-            win,
+            win: cfg.win.clamp(32, 1 << 14),
             min_tau,
             max_tau,
             threshold: pick(cfg.threshold, THRESHOLD),
@@ -582,12 +367,6 @@ impl Pitch {
             d: vec![0.0; max_tau + 1],
             cmnd: vec![1.0; max_tau + 1],
             jitter: Jitter::new(),
-            octave,
-            low: vec![0.0; win + max_tau + 2 - LP_TAPS],
-            recent: [0.0; CONTINUITY_FRAMES],
-            recent_len: 0,
-            recent_next: 0,
-            unvoiced_run: 0,
         }
     }
 
@@ -602,18 +381,9 @@ impl Pitch {
     }
 
     /// Analyses one pitch frame of [`Pitch::frame_len`] samples whose 25 ms level is `db`
-    /// (frames below the minimum level are not analysed), and updates the jitter and the
-    /// continuity state. Consecutive calls are consecutive frames of one stream.
+    /// (frames below the minimum level are not analysed), and updates the jitter.
     pub fn analyze(&mut self, frame: &[f32], db: f32) -> PitchFrame {
         let out = self.estimate(frame, db);
-        if out.voiced {
-            self.unvoiced_run = 0;
-        } else {
-            self.unvoiced_run = self.unvoiced_run.saturating_add(1);
-            if self.unvoiced_run >= CONTINUITY_RESET_FRAMES {
-                self.recent_len = 0;
-            }
-        }
         self.jitter.push(
             out.f0_hz
                 .map(|f| 1.0 / f64::from(f))
@@ -643,11 +413,6 @@ impl Pitch {
             0.0
         };
         let voiced = interior && ap <= self.max_ap && f0 >= self.fmin && f0 <= self.fmax;
-        let f0 = if voiced {
-            self.fix_octave(frame, tau)
-        } else {
-            f0
-        };
         PitchFrame {
             f0_hz: if voiced { Some(f0) } else { None },
             candidate_hz: f0,
@@ -655,110 +420,6 @@ impl Pitch {
             voicing_p: (1.0 - ap).clamp(0.0, 1.0),
             aperiodicity: ap,
         }
-    }
-
-    /// The octave checks and the continuity term on a voiced frame whose YIN lag is `tau`:
-    /// the f0 to report, Hz, always inside the f0 range.
-    fn fix_octave(&mut self, frame: &[f32], tau: f32) -> f32 {
-        let sr = SAMPLE_RATE as f32;
-        let cfg = self.octave;
-        if !cfg.check && !cfg.continuity {
-            return sr / tau;
-        }
-        let Some(src) = frame.get(..self.low.len() + LP_TAPS - 1) else {
-            return sr / tau;
-        };
-        low_pass(src, &mut self.low);
-        let low: &[f32] = &self.low;
-        let e0: f64 = low
-            .iter()
-            .take(self.win)
-            .map(|&v| f64::from(v) * f64::from(v))
-            .sum();
-        let range = (sr / self.fmax, sr / self.fmin);
-        let support = Support {
-            low,
-            win: self.win,
-            e0,
-            lags: range,
-        };
-        let Some((_, at_tau)) = support.near(tau) else {
-            return sr / tau;
-        };
-        let (mut lag, mut nd) = (tau, at_tau);
-        // the YIN f0 is returned bit for bit unless an octave was moved
-        let mut moved = false;
-        if cfg.check {
-            if let Some((at, at_double)) = support.near(2.0 * tau)
-                && at_double <= cfg.down_ratio * at_tau
-                && at_tau - at_double >= cfg.down_margin
-            {
-                (lag, nd, moved) = (at, at_double, true);
-            } else if self.cmnd_near(0.5 * tau) < cfg.up_gate
-                && let Some((at, at_half)) = support.near(0.5 * tau)
-                && at_half <= at_tau + cfg.up_margin
-            {
-                (lag, nd, moved) = (at, at_half, true);
-            }
-        }
-        let raw = sr / lag;
-        if cfg.continuity {
-            if let Some(median) = self.recent_median() {
-                let (jump_lo, jump_hi) = OCTAVE_JUMP_RATIO;
-                let ratio = raw / median;
-                let other = if (jump_lo..=jump_hi).contains(&ratio) {
-                    Some(2.0 * lag)
-                } else if (1.0 / jump_hi..=1.0 / jump_lo).contains(&ratio) {
-                    Some(0.5 * lag)
-                } else {
-                    None
-                };
-                if let Some((at, at_other)) = other.and_then(|cand| support.near(cand))
-                    && at_other <= nd + cfg.hold_margin
-                {
-                    (lag, moved) = (at, true);
-                }
-            }
-            self.remember(raw);
-        }
-        if moved {
-            sr / lag.clamp(range.0, range.1)
-        } else {
-            sr / tau
-        }
-    }
-
-    /// The smallest YIN `cmnd` at the three lags nearest `lag` (only lags below the chosen
-    /// one are read, which the search has always computed for this frame).
-    fn cmnd_near(&self, lag: f32) -> f32 {
-        let mid = lag.round() as usize;
-        self.cmnd
-            .get(mid.saturating_sub(1)..=mid + 1)
-            .map_or(1.0, |w| w.iter().copied().fold(f32::INFINITY, f32::min))
-    }
-
-    /// Median of the recent f0 values, once there are enough of them.
-    fn recent_median(&self) -> Option<f32> {
-        if self.recent_len < CONTINUITY_MIN_FRAMES {
-            return None;
-        }
-        let mut values = self.recent;
-        let values = &mut values[..self.recent_len];
-        values.sort_unstable_by(f32::total_cmp);
-        Some(values[values.len() / 2])
-    }
-
-    fn remember(&mut self, f0: f32) {
-        self.recent[self.recent_next] = f0;
-        self.recent_next = (self.recent_next + 1) % CONTINUITY_FRAMES;
-        self.recent_len = (self.recent_len + 1).min(CONTINUITY_FRAMES);
-    }
-
-    /// Forgets the recent f0 values of the continuity term (a new stream or speaker).
-    pub fn reset_continuity(&mut self) {
-        self.recent_len = 0;
-        self.recent_next = 0;
-        self.unvoiced_run = 0;
     }
 
     /// Jitter since the start or the last [`Pitch::reset_jitter`].
