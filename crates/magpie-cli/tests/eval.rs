@@ -228,10 +228,7 @@ fn expected_score_is_call_score_of_the_labels() {
         .collect();
     assert_eq!(expected, call_score(&manual, HOP_S));
     assert!(expected.score > 70.0);
-    assert!(matches!(
-        expected.band,
-        Band::HighlyDistressed | Band::AcuteCrisis
-    ));
+    assert!(matches!(expected.band, Band::Marked | Band::Severe));
 
     let no_expectation = parse_label(r#"{"turns": [{"start": 0, "end": 5, "speaker": "a"}]}"#);
     assert!(expected_call_score(&no_expectation.unwrap()).is_none());

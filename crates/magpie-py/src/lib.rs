@@ -358,6 +358,7 @@ fn score_dict<'py>(py: Python<'py>, c: &CallScore) -> PyResult<Bound<'py, PyDict
     d.set_item("lo", c.lo)?;
     d.set_item("hi", c.hi)?;
     d.set_item("band", c.band.label())?;
+    d.set_item("label", c.label())?;
     d.set_item("speaker", c.speaker)?;
     d.set_item("peak_at", c.peak_at)?;
     d.set_item("episodes", c.episodes.len())?;
@@ -366,12 +367,37 @@ fn score_dict<'py>(py: Python<'py>, c: &CallScore) -> PyResult<Bound<'py, PyDict
         c.episodes.iter().filter(|e| e.confirmed).count(),
     )?;
     d.set_item("reasons", reasons)?;
+    let alerts = PyList::empty(py);
+    for a in &c.alerts {
+        let ad = PyDict::new(py);
+        ad.set_item("kind", a.kind.label())?;
+        ad.set_item("t_start", a.t_start)?;
+        ad.set_item("t_end", a.t_end)?;
+        ad.set_item("confidence", a.confidence)?;
+        alerts.append(ad)?;
+    }
+    d.set_item("alerts", alerts)?;
     d.set_item("crying_s", c.crying_s)?;
     d.set_item("yelling_s", c.yelling_s)?;
     d.set_item("screaming_s", c.screaming_s)?;
     d.set_item("restricted_s", c.restricted_s)?;
+    d.set_item("low_arousal_s", c.low_arousal_s)?;
+    d.set_item("low_arousal", c.low_arousal)?;
     d.set_item("seconds_high", c.seconds_high)?;
+    d.set_item("speech_above_pct", c.speech_above_pct)?;
     d.set_item("end_level", c.end_level)?;
+    let trajectory = match &c.trajectory {
+        Some(t) => {
+            let td = PyDict::new(py);
+            td.set_item("start", t.start)?;
+            td.set_item("end", t.end)?;
+            td.set_item("change", t.change)?;
+            td.set_item("direction", t.direction.label())?;
+            Some(td)
+        }
+        None => None,
+    };
+    d.set_item("trajectory", trajectory)?;
     Ok(d)
 }
 
@@ -465,11 +491,13 @@ impl PyEngine {
         })
     }
 
-    /// The call severity so far (callable at any time), as a dict with the keys of the
-    /// ``call`` object of ``magpie-cli analyze --json``: ``score`` (None when nobody spoke),
-    /// ``lo``, ``hi``, ``band``, ``speaker``, ``peak_at``, ``episodes``,
-    /// ``confirmed_episodes``, ``reasons``, ``crying_s``, ``yelling_s``, ``screaming_s``,
-    /// ``restricted_s``, ``seconds_high``, ``end_level``.
+    /// The call score so far (callable at any time): a vocal distress level, not a risk
+    /// assessment. A dict with the keys of the ``call`` object of ``magpie-cli analyze
+    /// --json``: ``score`` (None when nobody spoke), ``lo``, ``hi``, ``band``, ``label``,
+    /// ``speaker``, ``peak_at``, ``episodes``, ``confirmed_episodes``, ``reasons``,
+    /// ``alerts``, ``crying_s``, ``yelling_s``, ``screaming_s``, ``restricted_s``,
+    /// ``low_arousal_s``, ``low_arousal``, ``seconds_high``, ``speech_above_pct``,
+    /// ``end_level``, ``trajectory``.
     fn call_score<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let score = py.detach(|| guarded("call_score", || Ok(self.lock().call_score())))?;
         score_dict(py, &score)

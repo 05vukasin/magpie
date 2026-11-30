@@ -131,7 +131,7 @@ fn steady_voice_reads_calm_after_warmup() {
     }
     let call = engine.call_score();
     assert!(call.episodes.is_empty());
-    assert_eq!(call.band, Band::Calm);
+    assert_eq!(call.band, Band::CalmMild);
 }
 
 #[test]

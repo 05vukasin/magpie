@@ -33,7 +33,11 @@ class TurnDict(TypedDict, total=False):
 Turn: TypeAlias = Union[tuple[float, float, SpeakerLabel], TurnDict]
 
 BandLabel: TypeAlias = Literal[
-    "-", "calm", "tense", "distressed", "highly distressed", "acute crisis"
+    "-", "calm / mild", "noticeable", "moderate", "marked", "severe (vocal)"
+]
+ScoreLabel: TypeAlias = Union[BandLabel, Literal["low vocal arousal, not necessarily calm"]]
+AlertKindLabel: TypeAlias = Literal[
+    "scream", "third-party shouting", "cut off after peak", "restricted speech"
 ]
 
 class Cues(TypedDict):
@@ -78,24 +82,47 @@ class Reason(TypedDict):
     text: str
     t: float | None
 
+class Alert(TypedDict):
+    """A safety alert beside the score: what, from when to when (seconds), how sure (0 to 1)."""
+
+    kind: AlertKindLabel
+    t_start: float
+    t_end: float
+    confidence: float
+
+class Trajectory(TypedDict):
+    """Mean stress over the first and the last seconds of the leading speaker's speech."""
+
+    start: float
+    end: float
+    change: float
+    direction: Literal["settled", "unchanged", "rose"]
+
 class CallScore(TypedDict):
-    """Call severity, with the keys of the ``call`` object of ``magpie-cli analyze --json``."""
+    """The call score: a vocal distress level, not a risk assessment. The keys of the
+    ``call`` object of ``magpie-cli analyze --json``."""
 
     score: float | None
     lo: float
     hi: float
     band: BandLabel
+    label: ScoreLabel
     speaker: int | None
     peak_at: float | None
     episodes: int
     confirmed_episodes: int
     reasons: list[Reason]
+    alerts: list[Alert]
     crying_s: float
     yelling_s: float
     screaming_s: float
     restricted_s: float
+    low_arousal_s: float
+    low_arousal: bool
     seconds_high: float
+    speech_above_pct: float | None
     end_level: float | None
+    trajectory: Trajectory | None
 
 class Analysis(TypedDict):
     """The result of ``analyze``."""
@@ -117,7 +144,7 @@ class Engine:
     def silence(self, t_ms: int, ms: int) -> None:
         """Marks ``ms`` milliseconds of silence for every speaker, starting at ``t_ms``."""
     def call_score(self) -> CallScore:
-        """The call severity so far (callable at any time)."""
+        """The call score so far (callable at any time)."""
 
 def analyze(
     samples: Samples,
