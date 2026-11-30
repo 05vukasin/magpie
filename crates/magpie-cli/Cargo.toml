@@ -9,12 +9,19 @@ rust-version.workspace = true
 readme = "README.md"
 publish = false
 
+[lib]
+name = "magpie_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "magpie-cli"
 path = "src/main.rs"
 
 [dependencies]
 magpie-affect.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
