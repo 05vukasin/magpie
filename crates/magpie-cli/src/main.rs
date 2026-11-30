@@ -51,6 +51,12 @@ enum Cmd {
         #[arg(long, value_name = "OUT_JSON")]
         json: Option<PathBuf>,
     },
+    /// Calibration on clean acted data (built with the `calib` feature).
+    #[cfg(feature = "calib")]
+    Calib {
+        #[command(subcommand)]
+        cmd: magpie_cli::calib::CalibCmd,
+    },
 }
 
 fn main() -> ExitCode {
@@ -73,6 +79,8 @@ fn main() -> ExitCode {
             decode,
             json.as_deref(),
         ),
+        #[cfg(feature = "calib")]
+        Cmd::Calib { cmd } => magpie_cli::calib::run(cmd),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

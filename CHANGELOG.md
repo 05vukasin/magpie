@@ -8,6 +8,15 @@ All notable changes to magpie are listed here. The format follows
 
 ### Changed
 
+- **Rule thresholds calibrated on clean acted speech** (numeric change): in the `deviation`
+  rule base the pitch-range terms are twice as wide on the widening side (high from z 1 to 3),
+  the pause-share terms half as wide (high from +0.075 to +0.175) and rule D10 weighs 0.2.
+  Fitted on the FIT speakers of CREMA-D (ODbL / DbCL) and Emo-DB 2.0 (CC BY 4.0) under
+  monotonic constraints; on held-out CREMA-D actors the ordinal correlation of stress with
+  acted intensity goes from 0.33 to 0.37 and the calm / strong AUC from 0.71 to 0.73, with
+  staged-call totals level. Method, attribution and numbers in `docs/calibration.md`; the
+  bands stay provisional until counsellor ratings exist.
+
 - **Call score bands in distress language** (breaking): `Band` is now `CalmMild` ("calm /
   mild", below 30), `Noticeable` (30 to 50), `Moderate` (50 to 70), `Marked` (70 to 85) and
   `Severe` ("severe (vocal)", 85 and above), plus `NoSpeech`. The word "crisis" is gone: the
@@ -29,6 +38,17 @@ All notable changes to magpie are listed here. The format follows
   a README per crate and a crate-level example that runs as a doctest. No numeric change.
 
 ### Added
+
+- **Calibration tooling**: `magpie-cli calib` (feature `calib`): `dump` runs the engine with a
+  trace of the fuzzy rule inputs (`magpie::fuzzy::trace`, feature `calib-trace` of the library,
+  off by default and absent from normal builds), `fit` replays the rules offline for a
+  deterministic coordinate descent with monotonic constraints and an acceptance gate, and
+  reports a logistic-regression baseline on the same inputs; `priors` measures pitch priors.
+  `train/build_sets.py` builds the synthetic calls from the corpora.
+- **Population pitch priors** `baseline::PITCH_PRIOR_FEMALE` and `PITCH_PRIOR_MALE`
+  (`PitchPrior::z`, `PitchPrior::nearest`), measured on the FIT speakers, for a cold start that
+  does not let a caller who is raised from the first word set their own baseline. Not used by
+  the engine yet.
 
 - **Safety alerts** beside the call score: `CallScore::alerts`, timestamped `Alert`s
   (`AlertKind::Scream`, `ThirdPartyShouting`, `CutOffAfterPeak`, `RestrictedSpeech`) with a

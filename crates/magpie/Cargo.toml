@@ -12,6 +12,10 @@ publish = false
 [lib]
 name = "magpie"
 
+[features]
+# Records the fuzzy rule inputs for the calibration tooling (magpie-cli calib); off by default.
+calib-trace = []
+
 [dependencies]
 
 [lints]
