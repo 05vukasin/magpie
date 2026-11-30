@@ -6,8 +6,12 @@
 /// see the research notes on arousal and stress), measured in the telephone band (300 to
 /// 3400 Hz). Inputs that a front end cannot provide stay `None` and their rules are skipped.
 ///
-/// Every threshold here is a **first guess** taken from the literature summaries in the
-/// research notes, to be calibrated on clean acted data before it is trusted.
+/// The thresholds started as first guesses from the literature summaries in the research
+/// notes. Round 9 calibrated part of them on clean acted data that allows commercial use
+/// (CREMA-D and Emo-DB, FIT speakers only; see docs/calibration.md): the widening side of the
+/// pitch range terms is twice as wide, the pause-share terms half as wide, and rule D10 weighs
+/// 0.2. Every other value is still the first guess. All of them stay provisional until rated
+/// calls exist.
 ///
 /// * Pitch: about 3 semitones is the smallest change listeners treat as meaningful ('t Hart);
 ///   under 1.5 st counts as unchanged. Shouting raises pitch by about +9 to +16 st on average
@@ -85,11 +89,12 @@ pub mod deviation {
         },
         VarDef {
             name: "pitch_range_dev",
-            // a widening of z >= 1.5 marks high arousal; narrow for fear and sadness
+            // a widening marks high arousal, narrow for fear and sadness; the widening side was
+            // calibrated (round 9): high from z 1 to 3 (first guess 0.5 to 1.5)
             terms: [
                 trap(-INF, -INF, -1.5, -0.5),
-                tri(-1.0, 0.0, 1.0),
-                trap(0.5, 1.5, INF, INF),
+                trap(-1.0, 0.0, 0.0, 2.0),
+                trap(1.0, 3.0, INF, INF),
             ],
             direction: 1,
         },
@@ -125,11 +130,12 @@ pub mod deviation {
         },
         VarDef {
             name: "pause_ratio_dev",
-            // many more pauses: +0.15 to +0.35 of the window more than usual
+            // many more pauses; calibrated (round 9): +0.075 to +0.175 of the window more than
+            // usual (first guess +0.15 to +0.35)
             terms: [
-                trap(-INF, -INF, 0.05, 0.15),
+                trap(-INF, -INF, 0.025, 0.075),
                 Mf::Zero,
-                trap(0.15, 0.35, INF, INF),
+                trap(0.075, 0.175, INF, INF),
             ],
             direction: 1,
         },
@@ -199,7 +205,7 @@ pub mod deviation {
         crate::rule!("D9", "pitch above the speaker's usual, below the shouting range",
             and(PITCH_DEV.is(HIGH), not(PITCH_LARGE.is(HIGH))) => stress.is(MEDIUM)),
         crate::rule!("D10", "flatter spectrum while speaking faster",
-            and(TILT_DEV.is(HIGH), RATE_DEV.is(HIGH)) => stress.is(MEDIUM)),
+            and(TILT_DEV.is(HIGH), RATE_DEV.is(HIGH)) => stress.is(MEDIUM), weight = 0.2),
         crate::rule!("D11", "rough or breathy voice with raised pitch",
             and(HNR_DEV.is(LOW), PITCH_DEV.is(HIGH)) => stress.is(MEDIUM)),
         crate::rule!("D12", "withdrawn: lower pitch, slower, narrow range (not calm)",

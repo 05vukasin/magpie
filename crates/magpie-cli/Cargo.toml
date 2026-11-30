@@ -17,6 +17,10 @@ path = "src/lib.rs"
 name = "magpie-cli"
 path = "src/main.rs"
 
+[features]
+# The `calib` subcommand (calibration on clean acted data); off by default.
+calib = ["magpie-affect/calib-trace"]
+
 [dependencies]
 magpie-affect.workspace = true
 clap.workspace = true

@@ -203,9 +203,10 @@ fn neutral_voice_is_low_stress() {
 
 #[test]
 fn pitch_up_ten_semitones_with_flatter_tilt_is_high_stress() {
+    // tilt +6 dB: fully "flatter"
     let r = dev(deviation::Inputs {
         pitch_dev_st: Some(10.0),
-        tilt_dev_db: Some(4.0),
+        tilt_dev_db: Some(6.0),
         ..neutral()
     });
     let s = r.stress.expect("stress");
@@ -461,4 +462,33 @@ fn unknown_variables_are_reported_and_never_panic() {
     };
     assert!(bad.validate().is_err());
     assert_eq!(Engine::new(bad).infer(&[Some(1.0); 8]).stress, None);
+}
+
+/// Monotonic constraints of the calibration (docs/calibration.md), in a neutral context: more
+/// pitch, a wider pitch range, a flatter spectrum, more loudness or a faster rate above the
+/// speaker's usual never lower stress, and a rougher voice never lowers it.
+#[test]
+fn deviation_is_monotonic_in_a_neutral_context() {
+    type Setter = fn(&mut deviation::Inputs, f32);
+    let sweeps: [(Setter, f32, f32, bool); 6] = [
+        (|i, v| i.pitch_dev_st = Some(v), 0.0, 20.0, false),
+        (|i, v| i.pitch_range_dev = Some(v), 0.0, 6.0, false),
+        (|i, v| i.tilt_dev_db = Some(v), 0.0, 10.0, false),
+        (|i, v| i.loudness_dev_db = Some(v), 0.0, 15.0, false),
+        (|i, v| i.rate_dev_z = Some(v), 0.0, 4.0, false),
+        (|i, v| i.hnr_dev_db = Some(v), -10.0, 0.0, true),
+    ];
+    for (k, (set, from, to, down)) in sweeps.iter().enumerate() {
+        let mut prev: Option<f32> = None;
+        for step in 0..=200u16 {
+            let mut inputs = neutral();
+            set(&mut inputs, from + (to - from) * f32::from(step) / 200.0);
+            let s = dev(inputs).stress.expect("stress");
+            if let Some(p) = prev {
+                let ok = if *down { s <= p + 0.05 } else { s >= p - 0.05 };
+                assert!(ok, "sweep {k} step {step}: {p} -> {s}");
+            }
+            prev = Some(s);
+        }
+    }
 }

@@ -819,7 +819,7 @@ impl EventDetector {
         let flat_rise = self.flat_mean.rise(frame.flatness);
         let rough_rise = modf.and_then(|m| self.rough_mean.rise(m.roughness));
 
-        let shout_core = self.shout_frame(frame, baseline, warm, level, cpps_z, hf_rise);
+        let shout_core = self.shout_frame(frame, baseline, warm, level, hf_rise);
         let restricted_frame = self.restricted_frame(frame, warm, level);
         let scream_core = self.scream_frame(
             frame,
@@ -881,7 +881,6 @@ impl EventDetector {
         base: &SpeakerBaseline,
         warm: bool,
         level: Option<f32>,
-        cpps_z: Option<f32>,
         hf_rise: Option<f32>,
     ) -> f32 {
         let cfg = self.cfg;
@@ -902,8 +901,9 @@ impl EventDetector {
             });
             let hf = hf_rise.map_or(0.0, |d| ramp_up(d, cfg.shout_hf_lo, cfg.shout_hf_hi));
             spectral = alpha.max(hammarberg.min(hf));
-            let cpps_ok = cpps_z.map_or(1.0, |z| ramp_up(z, -3.0, -1.5));
-            periodic = ramp_up(f.voicing_p, 0.6, 0.75).min(cpps_ok);
+            // CPPS is not used here: it falls with rising f0 (fewer harmonics per band), so a
+            // real shout an octave up would read as a collapsed voice. Voicing suffices.
+            periodic = ramp_up(f.voicing_p, 0.6, 0.75);
             loud = level.map_or(0.0, |d| ramp_up(d, 0.0, 6.0));
             raw = pitch.min(spectral).min(periodic) * (0.85 + 0.15 * loud);
         }

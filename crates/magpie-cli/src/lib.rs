@@ -3,6 +3,8 @@
 //! The binary is a thin layer over these modules, so all of it can be tested.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "calib")]
+pub mod calib;
 pub mod eval;
 pub mod run;
 pub mod wav;
