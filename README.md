@@ -34,12 +34,16 @@ with as little neural network as possible.
    relative to the speaker) matter more than raw level.
 
 6. **Judge a call by its worst moments.** People do not average: one or two outbursts change the
-   meaning of a whole call. Call severity is built from episodes (with hysteresis, minimum
+   meaning of a whole call. The call score is built from episodes (with hysteresis, minimum
    durations and confirmation on the lower edge of the uncertainty band), combined as
-   independent evidence, never as a mean.
+   independent evidence, never as a mean. It is a vocal distress level, not a risk assessment,
+   in five provisional bands: calm / mild, noticeable, moderate, marked, severe (vocal). Safety
+   alerts (screaming, a third voice shouting, a call cut off after a peak, restricted speech)
+   and the change from the start to the end of the call are reported beside it.
 
 7. **Quiet is not calm.** Whispering or very restricted speech can mean the speaker cannot talk
-   freely. magpie reports it separately and never reads it as low stress.
+   freely, and a flat, frozen voice can mean shock rather than calm. magpie reports them
+   separately and never reads them as a confident calm.
 
 8. **Small and fast.** No ONNX runtime, no network and no unsafe code in the core; a fixed amount
    of state per speaker; every change is measured for speed (ms per second of audio), peak memory
@@ -94,8 +98,9 @@ make bench   # speed of the prosody front end
 
 ## Not for
 
-Diagnosing people, lie detection, or any decision about a person made without a human. magpie
-gives cues and their reasons to a person who decides.
+Diagnosing people, risk assessment, lie detection, or any decision about a person made without a
+human. magpie gives cues and their reasons to a person who decides. It scores whatever voices
+it is given: feed it the caller only, never the voice of a product's own staff.
 
 ## Licence
 

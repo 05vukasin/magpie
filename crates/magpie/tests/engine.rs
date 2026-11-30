@@ -101,13 +101,14 @@ fn steady_voice_reads_calm_after_warmup() {
     let (frames, engine) = run(&x, 1600);
     // 30 s at 100 ms steps
     assert!(frames.len() >= 295, "{} frames", frames.len());
-    // nothing is read before the 10 s warm-up
+    // nothing is read before the 1 s cold start, and readings start soon after it
     assert!(
         frames
             .iter()
-            .filter(|f| f.t_ms < 9_000)
+            .filter(|f| f.t_ms < 900)
             .all(|f| f.stress.is_none() && f.band.is_none())
     );
+    assert!(frames.iter().any(|f| f.t_ms < 2_000 && f.stress.is_some()));
     let late: Vec<&Frame> = frames.iter().filter(|f| f.t_ms > 12_000).collect();
     assert!(!late.is_empty());
     for f in &late {
@@ -130,7 +131,35 @@ fn steady_voice_reads_calm_after_warmup() {
     }
     let call = engine.call_score();
     assert!(call.episodes.is_empty());
-    assert_eq!(call.band, Band::Calm);
+    assert_eq!(call.band, Band::CalmMild);
+}
+
+#[test]
+fn cold_start_band_narrows_as_the_baseline_grows() {
+    // a voice with a little pitch movement, so the baseline has a spread
+    let mut x = Vec::new();
+    for k in 0..20 {
+        x.extend(syllabic(140.0 + f64::from(k % 4) * 6.0, &[(4.0, 1.0)]));
+    }
+    let (frames, _) = run(&x, 1600);
+    let early: Vec<f32> = frames
+        .iter()
+        .filter(|f| f.stress.is_some() && f.t_ms < 3_000)
+        .filter_map(width)
+        .collect();
+    let late: Vec<f32> = frames
+        .iter()
+        .filter(|f| f.stress.is_some() && f.t_ms > 15_000)
+        .filter_map(width)
+        .collect();
+    assert!(!early.is_empty() && !late.is_empty());
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    assert!(
+        mean(&early) > mean(&late),
+        "early band {} late band {}",
+        mean(&early),
+        mean(&late)
+    );
 }
 
 #[test]

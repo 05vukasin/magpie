@@ -8,6 +8,18 @@ All notable changes to magpie are listed here. The format follows
 
 ### Changed
 
+- **Call score bands in distress language** (breaking): `Band` is now `CalmMild` ("calm /
+  mild", below 30), `Noticeable` (30 to 50), `Moderate` (50 to 70), `Marked` (70 to 85) and
+  `Severe` ("severe (vocal)", 85 and above), plus `NoSpeech`. The word "crisis" is gone: the
+  score is a vocal distress level, not a risk assessment, and the docs say so. The bands, the
+  crying / screaming / shouting floors (90 / 92 / 85, unchanged) and every timing constant
+  are documented as provisional engineering defaults until validated against counsellor
+  ratings (plan in `docs/evaluation.md`). `call_score` and `call_score_with` now treat the
+  slice as a whole call that ends at its last step (`CallScore::call_end`).
+- **Score inputs** (breaking for struct literals): `score::Reading` has a new optional `flat`
+  (low vocal arousal, 0 to 1) and `score::Step` a new optional `third_party_shout` (0 to 1);
+  both default to `None` in the constructors.
+
 - **Repository conventions**: crates live under `crates/` (`crates/magpie`, package
   `magpie-affect`, imported as `magpie`; `crates/magpie-cli`). Edition 2024, resolver 3, the
   compiler pinned in `rust-toolchain.toml` (1.100.0). Workspace lints: `unsafe_code` denied,
@@ -17,6 +29,23 @@ All notable changes to magpie are listed here. The format follows
   a README per crate and a crate-level example that runs as a doctest. No numeric change.
 
 ### Added
+
+- **Safety alerts** beside the call score: `CallScore::alerts`, timestamped `Alert`s
+  (`AlertKind::Scream`, `ThirdPartyShouting`, `CutOffAfterPeak`, `RestrictedSpeech`) with a
+  confidence, kept even when nobody spoke. `ScoreBuilder::finish_at(call_end)` scores a call
+  that has ended, which the cut-off alert needs; `finish` stays the live score.
+- **Low vocal arousal**: while a speaker's voice is flat for at least 20 % of their speech
+  (`Config::low_arousal_share`), the calm-call lower-edge rule is suspended for them and
+  `CallScore::label()` says "low vocal arousal, not necessarily calm"; `low_arousal_s` and
+  `low_arousal` on `CallScore`, `low_arousal_s` per speaker.
+- **Start versus end**: `CallScore::trajectory` (and per speaker), the mean stress over the
+  first and last 15 s of speech and a `Direction` (settled / unchanged / rose, 10 points),
+  with a reason when it rose. Tunable: `Config::trajectory_s`, `trajectory_delta`.
+- **Duration-weighted companion**: `CallScore::speech_above_pct`, the share of the leading
+  speaker's speech at or above 50 (`Config::share_level`), beside `seconds_high`.
+- New `Config` fields `low_arousal_share`, `trajectory_s`, `trajectory_delta`, `share_level`,
+  `alert_gap_s` and `cutoff_s`; the CLI JSON and text output and the Python dict carry
+  `label`, `alerts`, `low_arousal_s`, `low_arousal`, `speech_above_pct` and `trajectory`.
 
 - **Streaming engine** (`engine`): `Engine::push(speaker, samples, t_ms, on_frame)` runs, per
   speaker, the prosody front end and the envelope modulation analysis on the same samples,

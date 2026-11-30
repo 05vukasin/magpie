@@ -5,8 +5,9 @@
 //! signal processing, trackers and readable fuzzy rules, with as little neural network as
 //! possible. Every output says which rules fired.
 //!
-//! Call severity is judged by the worst moments, not the mean: a calm minute followed by a
-//! twenty-second outburst is not a calm call.
+//! The call score is judged by the worst moments, not the mean: a calm minute followed by a
+//! twenty-second outburst is not a calm call. It is a vocal distress level, not a risk
+//! assessment.
 //!
 //! ```
 //! use magpie::{Band, Reading, Step, call_score};
@@ -22,7 +23,7 @@
 //!     .collect();
 //! let call = call_score(&steps, hop);
 //! assert!(call.score > 70.0);
-//! assert!(matches!(call.band, Band::HighlyDistressed | Band::AcuteCrisis));
+//! assert!(matches!(call.band, Band::Marked | Band::Severe));
 //! assert_eq!(call.episodes.len(), 1);
 //! ```
 //!
@@ -46,7 +47,10 @@ pub mod spectrum;
 pub mod track;
 
 pub use fuzzy::{Engine as FuzzyEngine, Outcome as FuzzyOutcome};
-pub use score::{Band, CallScore, Config, Reading, ScoreBuilder, Step, VocalEvents, call_score};
+pub use score::{
+    Alert, AlertKind, Band, CallScore, Config, Direction, Reading, ScoreBuilder, Step, Trajectory,
+    VocalEvents, call_score,
+};
 pub use track::{
     Beta, BetaConfig, Dirichlet, DirichletConfig, EMOTION_LABELS, EmotionTracker, Kalman,
     KalmanConfig,

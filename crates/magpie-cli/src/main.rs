@@ -111,7 +111,7 @@ fn analyze(file: &Path, turns: Option<&Path>, json: bool) -> Result<(), String> 
         };
     });
     io_result.map_err(|e| format!("cannot write the output: {e}"))?;
-    let score = engine.call_score();
+    let score = engine.call_score_at(magpie_cli::eval::audio_end_ms(audio.samples.len()));
     let tail = if json {
         let wrapped = serde_json::json!({ "call": ScoreOut::from(&score) });
         wrapped.to_string()

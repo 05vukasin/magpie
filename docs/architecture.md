@@ -51,7 +51,7 @@ per-speaker state below.
 
 The two front ends are joined in sub-chunks of at most 64 hops through two fixed rings (64
 queued frames, 64 f0 values), so the engine allocates nothing per 10 ms frame and its output
-does not depend on how the samples were chunked. Per speaker the state is about 125 KB:
+does not depend on how the samples were chunked. Per speaker the state is about 128 KB:
 about 35 KB for `Prosody`, 55 KB for the modulation analyzer, 6 KB for the rate tracker,
 15 KB of baselines and a few KB of rings. Each step allocates only its list of fired rules.
 
@@ -61,7 +61,7 @@ about 35 KB for `Prosody`, 55 KB for the modulation analyzer, 6 KB for the rate 
   sample sequence, never on how it was chunked.
 - **Fixed state.** Analysers and trackers allocate in their constructors only; per-speaker
   state is a fixed number of bytes (a baseline is about 1.9 KB per cue, a whole speaker in
-  the engine about 125 KB).
+  the engine about 128 KB).
 - **Deterministic.** No randomness, no threads inside the library, summation orders fixed
   (the fuzzy centroid mirrors numpy's pairwise summation so the reference numbers match).
 - **Nothing panics on bad input.** Non-finite samples become zero; invalid readings are
