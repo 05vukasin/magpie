@@ -14,6 +14,28 @@ a shift (`x - median`, for cues with natural units such as semitones or dB) or a
 answers, follows slow drift, and can be frozen during an episode so that a long outburst does
 not become the new normal.
 
+## The engine, step by step
+
+The engine (`engine` module) runs everything per speaker. Audio arrives in chunks with a
+speaker id and a call time. Two front ends read the same samples: the prosody front end
+(pitch, level, spectrum, one set of cues every 10 ms) and the envelope modulation analysis
+(how the loudness moves: fast roughness, a syllable rhythm, a breathing rhythm). Their hops
+carry the same index, so each 10 ms frame is joined with its modulation features before the
+vocal event detectors see it.
+
+Every 10 ms frame also goes to the speaking rate tracker, which counts syllable nuclei
+(voiced peaks of the level contour) over the last 4 s. Its articulation rate (nuclei per
+second of actual speaking, pauses left out) is compared, in log, with the speaker's own usual
+rate: 20 % faster and 20 % slower are the same distance. Speaking faster than usual feeds the
+rules about fear-like speech and a flatter spectrum; slower, with more pauses, the rules
+about withdrawn speech; a usual rate together with a usual pitch supports a calm reading.
+
+Every step (100 ms by default) the frames are summarised (median pitch, mean level and
+spectral balance, pitch range over 2 s, pause share over 3 s, the articulation rate, the
+syllabic modulation of the level), compared with the speaker's baselines and handed to the
+fuzzy rules. Nothing is read before the baselines are warm (about 10 s of voiced speech), and
+the baselines stop learning while stress is high or a vocal event is active.
+
 ## Trackers
 
 Readings arrive once per analysis window and many windows have none (silence, the other

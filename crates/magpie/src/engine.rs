@@ -3,16 +3,33 @@
 //! # Data flow per speaker
 //!
 //! Every speaker id seen by [`Engine::push`] gets its own state: a [`Prosody`] front end, a
-//! [`SpeakerBaseline`], an [`EventDetector`], two step-level baselines (pitch range and pause
-//! share), Kalman trackers for stress and arousal, a few short rings of recent frames and a
-//! step accumulator.
+//! [`ModulationAnalyzer`] on the same samples, a [`RateTracker`], a [`SpeakerBaseline`], an
+//! [`EventDetector`], three step-level baselines (pitch range, pause share and log
+//! articulation rate), Kalman trackers for stress and arousal, a few short rings of recent
+//! frames and a step accumulator.
 //!
 //! ```text
-//! samples of speaker s -> Prosody (one FrameFeatures per 10 ms)
-//!   per frame: EventDetector, gated SpeakerBaseline update, rings, step accumulator
+//! samples of speaker s -> Prosody (one FrameFeatures per 10 ms, f0 kept by hop index)
+//!                      -> ModulationAnalyzer (one ModFeatures per 10 ms, same hop index)
+//!   per hop (FrameFeatures joined with ModFeatures by index):
+//!              EventDetector::push_with, RateTracker, gated SpeakerBaseline update, rings,
+//!              step accumulator
 //!   every step_ms: aggregate -> deviations vs the baseline -> deviation rules (fuzzy)
 //!                  -> Kalman (stress, arousal) -> Frame -> ScoreBuilder
 //! ```
+//!
+//! # Joining the two front ends
+//!
+//! [`Prosody`] and [`ModulationAnalyzer`] run on the same samples with the same analysis span
+//! (the analyzer's `span_len` is set to [`Prosody::span_len`]), so both emit hop `k` when
+//! sample `k * 160 + span_len` arrives, with the same `index` and `t_ms`. A push is fed to
+//! them in sub-chunks of at most 64 hops: the sub-chunk goes to [`Prosody`] first, whose
+//! frames are queued and whose f0 (converted to Hz, voiced frames only) is kept by index in a
+//! 64-slot ring; then the same sub-chunk goes to the analyzer, which looks the f0 of each hop
+//! up for its roughness (f0 beating is excluded), and each [`ModFeatures`] is paired with the
+//! queued frame of the same index. A frame left without a partner (which the shared span
+//! rules out) is processed without modulation features, in order. Both rings are fixed
+//! arrays, so the join allocates nothing and does not depend on the chunking.
 //!
 //! # One step
 //!
@@ -27,9 +44,18 @@
 //! * **CPPS**: the mean over the voiced frames;
 //! * **pitch range**: p90 minus p10 of the voiced f0 over the last 2 s, at least 20 values;
 //! * **pause share**: share of pause frames over the last 3 s;
+//! * **articulation rate**: the [`RateTracker`]'s syllable nuclei per second of phonation
+//!   over the last 4 s (at least 10 nuclei and 1 s of phonation), as it stands at the end of
+//!   the step;
 //! * **envelope modulation**: the share of the 2 to 8 Hz band in the modulation of the frame
 //!   level over the last second (a 100 point DFT, seven bins), scaled down when the level
-//!   varies by less than 6 dB (a steady tone or hum is not syllabic speech);
+//!   varies by less than 6 dB (a steady tone or hum is not syllabic speech). This is kept
+//!   rather than [`ModFeatures::syll_strength`]: the latter is a normalised autocorrelation
+//!   with no depth gate (a faint but periodic envelope reads as strong), needs 1.5 s of
+//!   signal and reads 0 on an irregular syllable train, while the rule input asks "is the
+//!   envelope syllabic at all" (whisper versus stationary noise);
+//! * **syllable rate**: [`ModFeatures::syll_hz`] of the last hop of the step (reported in
+//!   [`Cues::syllable_hz`], not a rule input);
 //! * **events**: the largest score of each event over the step.
 //!
 //! # Rule inputs ([`crate::fuzzy::deviation`])
@@ -40,7 +66,7 @@
 //! | `pitch_range_dev` | robust z of the pitch range against this speaker's range baseline |
 //! | `tilt_dev_db` | minus the alpha ratio deviation (alpha is low over high band, the rule input is high over low) |
 //! | `loudness_dev_db` | step level minus the median voiced level |
-//! | `rate_dev_z` | not measured yet (`None`: its rules are skipped) |
+//! | `rate_dev_z` | robust z of `ln(articulation rate)` against this speaker's rate baseline (None until both are known: its rules are then skipped) |
 //! | `pause_ratio_dev` | pause share minus this speaker's usual pause share |
 //! | `voicing` | voiced frames over speech frames |
 //! | `hnr_dev_db` | CPPS deviation |
@@ -50,7 +76,13 @@
 //! Rules run only once the speaker's baseline is warm and at least a quarter of the step is
 //! speech. The fuzzy band comes from [`crate::fuzzy::Engine::infer_band`] with nominal input
 //! uncertainties (1 st of pitch, 0.5 of range z, 1 dB of tilt and CPPS, 2 dB of level, 0.05 of
-//! pause share).
+//! pause share, 0.5 of rate z: a window of 10 to 20 nuclei carries 22 to 32 % of counting
+//! error, about half a z against a log-rate spread near 0.1).
+//!
+//! The rate baseline holds `ln(articulation rate)` (log space, so 20 % faster and 20 % slower
+//! are the same distance) from -1 to 3 (0.37 to 20 nuclei per second) in bins of 0.01 (1 %),
+//! with a MAD floor of 0.05 (a spread under 5 % is never taken as the speaker's spread). It
+//! warms after as many rated steps as cover 10 s, like the other step baselines.
 //!
 //! # Tracking
 //!
@@ -88,11 +120,14 @@
 //!
 //! # Memory and determinism
 //!
-//! Per speaker about 50 KB, counted from the buffer sizes: the front end about 35 KB (analysis
-//! span, YIN, a 1024 point FFT and the cepstral history), the six cue baselines about 10 KB,
-//! the two step baselines about 2 KB, the rings 2.4 KB and the step buffers `4 * frames + 800`
-//! bytes. The score builder keeps every scored step (about 41 bytes each, see
-//! [`ScoreBuilder`]). Nothing allocates per 10 ms frame; each step allocates its `fired` list.
+//! Per speaker about 115 KB, counted from the buffer sizes: the front end about 35 KB (analysis
+//! span, YIN, a 1024 point FFT and the cepstral history), the modulation analyzer about 55 KB
+//! (two modulation spectrum tables, rings, a 128 point FFT), the rate tracker about 5.6 KB
+//! (4 s of 12-byte slots and a level histogram), the six cue baselines about 10 KB, the three
+//! step baselines about 5 KB, the rings 2.4 KB, the join of the two front ends about 6 KB (64
+//! queued frames and 64 f0 slots) and the step buffers `4 * frames + 800` bytes. The score
+//! builder keeps every scored step (about 41 bytes each, see [`ScoreBuilder`]). Nothing
+//! allocates per 10 ms frame; each step allocates its `fired` list.
 //! The output depends only on the samples, the times and the speaker ids, never on how the
 //! samples were chunked, and nothing panics on empty or non-finite input.
 
@@ -103,6 +138,9 @@ use crate::energy::SILENCE_DB;
 use crate::events::{EventConfig, EventDetector, EventScores};
 use crate::frame::{FrameFeatures, HOP_LEN, Prosody, ProsodyConfig, SAMPLE_RATE};
 use crate::fuzzy::{Engine as FuzzyEngine, Outcome, deviation};
+use crate::modulation::{ModFeatures, ModulationAnalyzer, ModulationConfig};
+use crate::pitch::st_to_hz;
+use crate::rate::{RateConfig, RateTracker};
 use crate::score::{CallScore, Reading, ScoreBuilder, Step, VocalEvents};
 use crate::track::{Kalman, KalmanConfig};
 
@@ -136,6 +174,14 @@ pub struct Cues {
     pub voicing: f32,
     /// Share of pause frames over the last seconds, 0 to 1.
     pub pause_ratio: f32,
+    /// Robust z of the articulation rate (log of syllable nuclei per second of phonation over
+    /// the last 4 s) against this speaker's rate baseline; positive is faster than usual.
+    /// None until the rate is measurable and its baseline is warm.
+    pub rate_dev_z: Option<f32>,
+    /// Syllabic rate of the voice envelope at the end of the step, Hz (2 to 8), when the
+    /// envelope is periodic enough (from the modulation analysis, not compared with a
+    /// baseline).
+    pub syllable_hz: Option<f32>,
 }
 
 /// One analysed step for one speaker.
@@ -185,6 +231,21 @@ const MOD_DEPTH_DB: f64 = 6.0;
 const MOD_MIN_VAR: f64 = 1.0;
 /// Level floor of the envelope, dBFS (digital silence would dominate otherwise).
 const MOD_FLOOR_DB: f32 = -90.0;
+/// Hops of the join between the front end and the modulation analyzer: a push is fed to
+/// both in sub-chunks of at most this many hops, and the join rings hold this many.
+const JOIN_HOPS: usize = 64;
+/// [`JOIN_HOPS`] as a hop index modulus.
+const JOIN_HOPS_U64: u64 = 64;
+/// Samples of one join sub-chunk.
+const JOIN_SAMPLES: usize = JOIN_HOPS * HOP_LEN;
+/// Rate baseline: lowest `ln(nuclei per second)` (0.37 per second).
+const RATE_LN_LO: f32 = -1.0;
+/// Rate baseline: highest `ln(nuclei per second)` (20 per second).
+const RATE_LN_HI: f32 = 3.0;
+/// Rate baseline bin width in log rate (1 % steps).
+const RATE_LN_BIN: f32 = 0.01;
+/// Rate baseline MAD floor in log rate (a 5 % spread).
+const RATE_LN_MAD_FLOOR: f32 = 0.05;
 /// Smallest speech share of a step whose rules run.
 const MIN_SPEECH: f32 = 0.25;
 /// Tracked stress below which baselines learn.
@@ -207,7 +268,7 @@ const INPUT_SD: deviation::Inputs = deviation::Inputs {
     pitch_range_dev: Some(0.5),
     tilt_dev_db: Some(1.0),
     loudness_dev_db: Some(2.0),
-    rate_dev_z: None,
+    rate_dev_z: Some(0.5),
     pause_ratio_dev: Some(0.05),
     voicing: None,
     hnr_dev_db: Some(1.0),
@@ -302,6 +363,120 @@ impl Ring {
     }
 }
 
+/// Slot of hop `index` in a join ring.
+fn join_slot(index: u64) -> usize {
+    usize::try_from(index % JOIN_HOPS_U64).unwrap_or(0)
+}
+
+/// The f0 of the most recent front-end frames, Hz, by hop index (NaN when unvoiced).
+#[derive(Debug, Clone)]
+struct HopF0 {
+    slots: [(u64, f32); JOIN_HOPS],
+}
+
+impl HopF0 {
+    fn new() -> Self {
+        Self {
+            slots: [(u64::MAX, f32::NAN); JOIN_HOPS],
+        }
+    }
+
+    /// Keeps the f0 of frame `f`.
+    fn set(&mut self, f: &FrameFeatures) {
+        let hz = f
+            .f0_st
+            .filter(|st| f.voiced && st.is_finite())
+            .map_or(f32::NAN, st_to_hz);
+        if let Some(slot) = self.slots.get_mut(join_slot(f.index)) {
+            *slot = (f.index, hz);
+        }
+    }
+
+    /// The f0 of hop `index`, Hz, when that frame is held and voiced.
+    fn get(&self, index: u64) -> Option<f32> {
+        self.slots
+            .get(join_slot(index))
+            .filter(|slot| slot.0 == index)
+            .map(|slot| slot.1)
+            .filter(|hz| hz.is_finite())
+    }
+}
+
+/// Front-end frames waiting for the modulation features of the same hop, oldest first.
+#[derive(Debug, Clone)]
+struct FrameQueue {
+    buf: [Option<FrameFeatures>; JOIN_HOPS],
+    head: usize,
+    len: usize,
+}
+
+impl FrameQueue {
+    fn new() -> Self {
+        Self {
+            buf: [None; JOIN_HOPS],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Queues a frame. A sub-chunk yields at most [`JOIN_HOPS`] frames and the queue is
+    /// drained after each, so it never overflows; if it did, the oldest frame would be
+    /// dropped rather than panic.
+    fn push(&mut self, f: &FrameFeatures) {
+        if self.len == JOIN_HOPS {
+            let _ = self.pop();
+        }
+        if let Some(slot) = self.buf.get_mut((self.head + self.len) % JOIN_HOPS) {
+            *slot = Some(*f);
+            self.len += 1;
+        }
+    }
+
+    /// Index of the oldest queued frame.
+    fn front(&self) -> Option<u64> {
+        if self.len == 0 {
+            return None;
+        }
+        self.buf
+            .get(self.head)
+            .and_then(Option::as_ref)
+            .map(|f| f.index)
+    }
+
+    /// Takes the oldest queued frame.
+    fn pop(&mut self) -> Option<FrameFeatures> {
+        if self.len == 0 {
+            return None;
+        }
+        let f = self.buf.get_mut(self.head).and_then(Option::take);
+        self.head = (self.head + 1) % JOIN_HOPS;
+        self.len -= 1;
+        f
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Takes the oldest queued frame when its index is below `index`.
+    fn pop_before(&mut self, index: u64) -> Option<FrameFeatures> {
+        if self.front().is_some_and(|front| front < index) {
+            self.pop()
+        } else {
+            None
+        }
+    }
+
+    /// Takes the oldest queued frame when its index is `index`.
+    fn pop_at(&mut self, index: u64) -> Option<FrameFeatures> {
+        if self.front() == Some(index) {
+            self.pop()
+        } else {
+            None
+        }
+    }
+}
+
 /// What is shared by every speaker of one engine.
 #[derive(Debug, Clone)]
 struct Shared {
@@ -351,6 +526,8 @@ struct StepAcc {
     db_speech: Mean,
     cpps: Mean,
     events: EventScores,
+    /// Syllabic rate of the latest hop with modulation features.
+    syll_hz: Option<f32>,
     /// End of the latest frame, in samples from the start of the call.
     end_sample: u64,
 }
@@ -388,6 +565,7 @@ impl StepAcc {
             db_speech: Mean::default(),
             cpps: Mean::default(),
             events: EventScores::default(),
+            syll_hz: None,
             end_sample: 0,
         }
     }
@@ -403,6 +581,7 @@ impl StepAcc {
         self.db_speech = Mean::default();
         self.cpps = Mean::default();
         self.events = EventScores::default();
+        self.syll_hz = None;
     }
 
     fn add(&mut self, f: &FrameFeatures, ev: &EventScores) {
@@ -461,6 +640,9 @@ struct StepStats {
     cpps: Option<f32>,
     range: Option<f32>,
     speech_mod: Option<f32>,
+    /// Articulation rate, nuclei per second of phonation (finite and positive).
+    artic: Option<f32>,
+    syll_hz: Option<f32>,
 }
 
 /// A step's deviations from the speaker's baselines.
@@ -486,6 +668,9 @@ struct Analysis {
     baseline: SpeakerBaseline,
     range_base: Baseline,
     pause_base: Baseline,
+    /// Baseline of `ln(articulation rate)`.
+    rate_base: Baseline,
+    rate: RateTracker,
     events: EventDetector,
     stress: Kalman,
     arousal: Kalman,
@@ -500,10 +685,14 @@ struct Analysis {
     scratch: Vec<f32>,
 }
 
-/// One speaker: its front end and its analysis (split so both can be borrowed at once).
+/// One speaker: its two front ends, their join and its analysis (split so all can be
+/// borrowed at once).
 #[derive(Debug, Clone)]
 struct Speaker {
     prosody: Prosody,
+    modulation: ModulationAnalyzer,
+    f0_hz: HopF0,
+    pending: FrameQueue,
     an: Analysis,
 }
 
@@ -531,8 +720,23 @@ impl Speaker {
             mad_floor: 0.02,
             halve_at: HALVE_AT,
         });
+        let rate_base = Baseline::new(BaselineConfig {
+            lo: RATE_LN_LO,
+            hi: RATE_LN_HI,
+            bin_width: RATE_LN_BIN,
+            warmup: step_warmup,
+            mad_floor: RATE_LN_MAD_FLOOR,
+            halve_at: HALVE_AT,
+        });
+        let modulation = ModulationAnalyzer::new(ModulationConfig {
+            span_len: prosody.span_len(),
+            ..ModulationConfig::DEFAULT
+        });
         Self {
             prosody,
+            modulation,
+            f0_hz: HopF0::new(),
+            pending: FrameQueue::new(),
             an: Analysis {
                 id,
                 samples_in: 0,
@@ -540,6 +744,8 @@ impl Speaker {
                 baseline: SpeakerBaseline::new(WARMUP),
                 range_base,
                 pause_base,
+                rate_base,
+                rate: RateTracker::new(RateConfig::default()),
                 events: EventDetector::new(EventConfig::default()),
                 stress: Kalman::new(STRESS_KALMAN),
                 arousal: Kalman::new(KalmanConfig::AROUSAL),
@@ -570,25 +776,32 @@ impl Analysis {
             self.baseline.freeze();
             self.range_base.freeze();
             self.pause_base.freeze();
+            self.rate_base.freeze();
         } else {
             self.baseline.unfreeze();
             self.range_base.unfreeze();
             self.pause_base.unfreeze();
+            self.rate_base.unfreeze();
         }
         !self.frozen && !event && stress.is_none_or(|s| s < UPDATE_BELOW)
     }
 
-    /// One 10 ms frame, from the push that started at call time `t_ms` after
-    /// `samples_before` samples of this speaker. Returns the frame and score step when it
-    /// completes a step.
+    /// One 10 ms frame with the modulation features of the same hop, from the push that
+    /// started at call time `t_ms` after `samples_before` samples of this speaker. Returns the
+    /// frame and score step when it completes a step.
     fn frame(
         &mut self,
         f: &FrameFeatures,
+        modf: Option<&ModFeatures>,
         t_ms: u64,
         samples_before: u64,
         shared: &Shared,
     ) -> Option<(Frame, Step)> {
-        let ev = self.events.push(f, &self.baseline);
+        let ev = self.events.push_with(f, modf, &self.baseline);
+        self.rate.push(f);
+        if let Some(m) = modf {
+            self.acc.syll_hz = m.syll_hz.filter(|hz| hz.is_finite());
+        }
         let event = event_active(&ev);
         if self.policy(event) {
             self.baseline.update(f);
@@ -651,6 +864,12 @@ impl Analysis {
             cpps: acc.cpps.get(),
             range: pitch_range(&self.f0_ring, &mut self.scratch),
             speech_mod: None,
+            artic: self
+                .rate
+                .features()
+                .artic_rate
+                .filter(|rate| rate.is_finite() && *rate > 0.0),
+            syll_hz: acc.syll_hz,
         }
     }
 
@@ -666,6 +885,9 @@ impl Analysis {
                 self.range_base.push(range);
             }
             self.pause_base.push(st.pause_ratio);
+            if let Some(artic) = st.artic {
+                self.rate_base.push(artic.ln());
+            }
         }
         let dt = self
             .last_t_ms
@@ -688,6 +910,10 @@ impl Analysis {
         let diff =
             |cue: &Baseline, value: Option<f32>| value.and_then(|v| cue.diff(v)).filter(|_| warm);
         let range_z = st.range.and_then(|r| self.range_base.z(r)).filter(|_| warm);
+        let rate_z = st
+            .artic
+            .and_then(|artic| self.rate_base.z(artic.ln()))
+            .filter(|_| warm);
         Deviations {
             warm,
             cues: Cues {
@@ -698,6 +924,8 @@ impl Analysis {
                 cpps_dev_db: diff(&base.cpps, st.cpps),
                 voicing: st.voicing,
                 pause_ratio: st.pause_ratio,
+                rate_dev_z: rate_z,
+                syllable_hz: st.syll_hz,
             },
             range_z,
             pause_dev: diff(&self.pause_base, Some(st.pause_ratio)),
@@ -725,7 +953,7 @@ impl Analysis {
             pitch_range_dev: dev.range_z,
             tilt_dev_db: cues.alpha_dev_db.map(|alpha| -alpha),
             loudness_dev_db: cues.loudness_dev_db,
-            rate_dev_z: None,
+            rate_dev_z: cues.rate_dev_z,
             pause_ratio_dev: dev.pause_dev,
             voicing: Some(st.voicing_speech),
             hnr_dev_db: cues.cpps_dev_db,
@@ -933,14 +1161,44 @@ impl Engine {
         let sp = speakers
             .entry(speaker)
             .or_insert_with(|| Speaker::new(speaker, shared));
-        let Speaker { prosody, an } = sp;
+        let Speaker {
+            prosody,
+            modulation,
+            f0_hz,
+            pending,
+            an,
+        } = sp;
         let before = an.samples_in;
-        prosody.push(samples, |f| {
-            if let Some((frame, step)) = an.frame(f, t_ms, before, shared) {
-                score.push(&step);
-                on_frame(&frame);
+        for part in samples.chunks(JOIN_SAMPLES) {
+            prosody.push(part, |f| {
+                f0_hz.set(f);
+                pending.push(f);
+            });
+            let mut emit = |f: &FrameFeatures, modf: Option<&ModFeatures>| {
+                if let Some((frame, step)) = an.frame(f, modf, t_ms, before, shared) {
+                    score.push(&step);
+                    on_frame(&frame);
+                }
+            };
+            let lookup: &HopF0 = f0_hz;
+            modulation.push(
+                part,
+                |index| lookup.get(index),
+                |m| {
+                    while let Some(f) = pending.pop_before(m.index) {
+                        emit(&f, None);
+                    }
+                    if let Some(f) = pending.pop_at(m.index) {
+                        emit(&f, Some(m));
+                    }
+                },
+            );
+            while !pending.is_empty() {
+                if let Some(f) = pending.pop() {
+                    emit(&f, None);
+                }
             }
-        });
+        }
         an.samples_in = before.saturating_add(u64::try_from(samples.len()).unwrap_or(u64::MAX));
     }
 

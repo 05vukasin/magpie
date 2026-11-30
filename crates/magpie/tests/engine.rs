@@ -37,6 +37,28 @@ fn harmonic(f0: f64, power: f64, secs: f64) -> Vec<f32> {
     x.iter().map(|v| (0.5 * v / peak) as f32).collect()
 }
 
+/// A steady voice (`harmonic(f0, 1.5, ..)`) under a syllable-like raised-cosine envelope:
+/// each `(rate_hz, secs)` segment pulses at `rate_hz` for `secs`, phase continuous across
+/// segments, troughs at a tenth of the peak (-20 dB).
+fn syllabic(f0: f64, segments: &[(f64, f64)]) -> Vec<f32> {
+    let secs: f64 = segments.iter().map(|s| s.1).sum();
+    let mut x = harmonic(f0, 1.5, secs);
+    let mut phase = 0.0f64;
+    let mut i = 0usize;
+    for &(rate, len) in segments {
+        let step = 2.0 * std::f64::consts::PI * rate / SR;
+        for _ in 0..(len * SR) as usize {
+            if let Some(v) = x.get_mut(i) {
+                let env = 0.1 + 0.9 * (0.5 - 0.5 * phase.cos());
+                *v = (f64::from(*v) * env) as f32;
+            }
+            phase += step;
+            i += 1;
+        }
+    }
+    x
+}
+
 /// `f0` raised by `st` semitones.
 fn raise(f0: f64, st: f64) -> f64 {
     f0 * 2f64.powf(st / 12.0)
@@ -308,4 +330,95 @@ fn bad_input_never_panics() {
     feed(&mut tiny, 0, &harmonic(150.0, 1.5, 0.5), 0, 777, &mut out);
     assert!(out.len() >= 40, "{} frames", out.len());
     assert!(out.windows(2).all(|w| w[1].t_ms > w[0].t_ms));
+}
+
+#[test]
+fn faster_syllables_raise_the_rate_deviation() {
+    // 24 s at 5 syllables per second (the speaker's usual), then 8 s at 8 per second
+    let x = syllabic(150.0, &[(5.0, 24.0), (8.0, 8.0)]);
+    let (frames, _) = run(&x, 1600);
+    let usual: Vec<&Frame> = frames
+        .iter()
+        .filter(|f| f.t_ms > 16_000 && f.t_ms <= 24_000)
+        .collect();
+    let usual_z: Vec<f32> = usual.iter().filter_map(|f| f.cues.rate_dev_z).collect();
+    assert!(
+        usual_z.len() * 2 > usual.len(),
+        "{} of {} usual steps have a rate deviation",
+        usual_z.len(),
+        usual.len()
+    );
+    let usual_mean = usual_z.iter().sum::<f32>() / usual_z.len() as f32;
+    assert!(usual_mean.abs() < 1.0, "usual rate z {usual_mean}");
+    // the rate reaches the rules: rate and pitch near usual fire D15
+    assert!(
+        usual.iter().any(|f| f.fired.contains(&"D15")),
+        "D15 never fired on the usual voice"
+    );
+    // once the 4 s rate window holds only the faster stretch
+    let fast: Vec<f32> = frames
+        .iter()
+        .filter(|f| f.t_ms > 29_000)
+        .filter_map(|f| f.cues.rate_dev_z)
+        .collect();
+    assert!(!fast.is_empty(), "no rate deviation in the fast stretch");
+    let fast_mean = fast.iter().sum::<f32>() / fast.len() as f32;
+    assert!(
+        fast_mean > usual_mean + 2.0,
+        "fast rate z {fast_mean} vs usual {usual_mean}"
+    );
+    assert!(fast.iter().all(|&z| z > 0.5), "{fast:?}");
+}
+
+#[test]
+fn modulation_features_reach_the_steps() {
+    let x = syllabic(150.0, &[(5.0, 14.0), (8.0, 6.0)]);
+    let (frames, _) = run(&x, 1600);
+    // the syllabic rate is the modulation analyzer's, joined hop by hop with the frames that
+    // also go to the event detector
+    let slow: Vec<f32> = frames
+        .iter()
+        .filter(|f| f.t_ms > 3_000 && f.t_ms <= 14_000)
+        .filter_map(|f| f.cues.syllable_hz)
+        .collect();
+    assert!(
+        slow.len() > 80,
+        "{} slow steps with a syllable rate",
+        slow.len()
+    );
+    for hz in &slow {
+        assert!((4.5..=5.5).contains(hz), "slow syllable rate {hz}");
+    }
+    for f in frames.iter().filter(|f| f.t_ms > 16_500) {
+        if let Some(hz) = f.cues.syllable_hz {
+            assert!(hz > 6.0, "fast syllable rate {hz} at {}", f.t_ms);
+        }
+    }
+    for f in &frames {
+        let e = f.events;
+        for v in [e.cry, e.laugh, e.shout, e.scream, e.restricted] {
+            assert!(
+                v.is_finite() && (0.0..=1.0).contains(&v),
+                "event {v} at {}",
+                f.t_ms
+            );
+        }
+    }
+    let (again, _) = run(&x, 1600);
+    assert_eq!(frames, again);
+}
+
+#[test]
+fn chunk_size_does_not_change_rate_and_modulation() {
+    let x = syllabic(150.0, &[(5.0, 14.0), (8.0, 4.0)]);
+    // chunk sizes are whole milliseconds so the push times are exact; 20_000 samples is
+    // larger than the engine's internal sub-chunk
+    let (a, ea) = run(&x, 160);
+    assert!(a.iter().any(|f| f.cues.syllable_hz.is_some()));
+    assert!(a.iter().any(|f| f.cues.rate_dev_z.is_some()));
+    for chunk in [2_400, 20_000] {
+        let (b, eb) = run(&x, chunk);
+        assert_eq!(a, b, "chunk {chunk}");
+        assert_eq!(ea.call_score(), eb.call_score(), "chunk {chunk}");
+    }
 }

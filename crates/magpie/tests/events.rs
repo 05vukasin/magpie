@@ -1,6 +1,8 @@
 //! Vocal event detectors on synthetic, hand-built frame features (no audio). Every value is
 //! fictional: a "normal voice" around 170 Hz with fixed spectral cues and a small repeating
 //! wobble, warmed into a speaker baseline, then shouted, whispered, screamed or paused frames.
+//! The crying, laughing and roughness tests also build the envelope modulation cues of each
+//! hop by hand, as the modulation analyzer would report them.
 
 // Frame indices (small) are cast to floats for the wobble pattern, scores that must be exactly
 // zero are compared exactly, and single-letter names follow the detector notation.
@@ -13,6 +15,7 @@
 use magpie::baseline::SpeakerBaseline;
 use magpie::events::{EventConfig, EventDetector, EventScores, REASON_NAMES};
 use magpie::frame::FrameFeatures;
+use magpie::modulation::ModFeatures;
 
 /// Median f0 of the fictional speaker, semitones re 100 Hz (about 168 Hz).
 const F0: f32 = 9.0;
@@ -338,5 +341,342 @@ fn same_input_gives_same_output() {
     let mut c = EventDetector::default();
     let xs: Vec<EventScores> = (0..1200).map(|k| a.push(&make(k), &b)).collect();
     let ys: Vec<EventScores> = (0..1200).map(|k| c.push(&make(k), &b)).collect();
+    assert_eq!(xs, ys);
+}
+
+/// Modulation cues of ordinary speech: a weak, irregular syllable rhythm near 4.5 Hz, no clear
+/// breathing rhythm, one burst in the last 4 s, a smooth envelope.
+fn speech_mod(k: u64) -> ModFeatures {
+    ModFeatures {
+        index: k,
+        t_ms: k * 10,
+        roughness: 0.3,
+        roughness_db: -3.0,
+        syll_hz: Some(4.5),
+        syll_strength: 0.45,
+        syll_regularity: Some(0.45),
+        breath_hz: Some(0.5),
+        breath_strength: 0.25,
+        bursts_4s: 1,
+        burst_mean_ms: 600.0,
+    }
+}
+
+/// Modulation cues of a laugh: a strong, metronomic syllable train at 5 Hz.
+fn laugh_mod(k: u64) -> ModFeatures {
+    ModFeatures {
+        syll_hz: Some(5.0),
+        syll_strength: 0.75,
+        syll_regularity: Some(0.08),
+        breath_hz: None,
+        breath_strength: 0.05,
+        bursts_4s: 0,
+        burst_mean_ms: 0.0,
+        ..speech_mod(k)
+    }
+}
+
+/// Modulation cues of sobbing: bursts paced at 0.8 Hz, three long bursts in the last 4 s, no
+/// syllable train.
+fn sob_mod(k: u64) -> ModFeatures {
+    ModFeatures {
+        syll_hz: None,
+        syll_strength: 0.1,
+        syll_regularity: None,
+        breath_hz: Some(0.8),
+        breath_strength: 0.6,
+        bursts_4s: 3,
+        burst_mean_ms: 750.0,
+        ..speech_mod(k)
+    }
+}
+
+/// A breathy, unvoiced but audible frame (aspiration or inhalation): noisy and quieter.
+fn breathy(k: u64) -> FrameFeatures {
+    FrameFeatures {
+        voiced: false,
+        voicing_p: 0.2,
+        f0_st: None,
+        cpps: None,
+        db: DB - 8.0,
+        flatness: 0.4,
+        hf_ratio: 0.3,
+        ..normal(k)
+    }
+}
+
+/// Laughing, frame `j` of the laugh: 200 ms syllables, 120 ms of aspiration then 80 ms of a
+/// vowel 6 st above the speaker's median.
+fn laughing(k: u64, j: u64) -> (FrameFeatures, ModFeatures) {
+    let f = if j % 20 < 12 {
+        breathy(k)
+    } else {
+        FrameFeatures {
+            f0_st: Some(F0 + 6.0),
+            voicing_p: 0.8,
+            ..normal(k)
+        }
+    };
+    (f, laugh_mod(k))
+}
+
+/// Sobbing, frame `j` of the cry: cycles of 1.25 s (0.8 Hz), a 750 ms voiced burst 5 st above
+/// the median with low voicing probability and collapsed CPPS, then a 500 ms noisy inhalation.
+fn crying(k: u64, j: u64) -> (FrameFeatures, ModFeatures) {
+    let f = if j % 125 < 75 {
+        FrameFeatures {
+            f0_st: Some(F0 + 5.0),
+            voicing_p: 0.6,
+            cpps: Some(6.0),
+            ..normal(k)
+        }
+    } else {
+        breathy(k)
+    };
+    (f, sob_mod(k))
+}
+
+/// Ordinary speech with its modulation cues (consonants, a pause every 2 s).
+fn speaking(k: u64, j: u64) -> (FrameFeatures, ModFeatures) {
+    let f = if j % 200 >= 170 {
+        pause(k)
+    } else if j.is_multiple_of(10) {
+        consonant(k)
+    } else {
+        normal(k)
+    };
+    (f, speech_mod(k))
+}
+
+/// High-pitched (+15 st), slightly less periodic voice with a smooth envelope.
+fn high_smooth(k: u64, _j: u64) -> (FrameFeatures, ModFeatures) {
+    let f = FrameFeatures {
+        f0_st: Some(F0 + 15.0),
+        voicing_p: 0.75,
+        ..normal(k)
+    };
+    (f, speech_mod(k))
+}
+
+/// The same voice with a rough envelope (30 to 150 Hz modulation well above the speaker's).
+fn high_rough(k: u64, j: u64) -> (FrameFeatures, ModFeatures) {
+    let (f, m) = high_smooth(k, j);
+    (
+        f,
+        ModFeatures {
+            roughness: 0.6,
+            roughness_db: 4.0,
+            ..m
+        },
+    )
+}
+
+/// A detector that has heard 3 s of normal voice with its modulation cues (its running
+/// spectral and roughness levels are ready).
+fn primed_mod(b: &SpeakerBaseline) -> (EventDetector, u64) {
+    let mut d = EventDetector::new(EventConfig::default());
+    let mut k = 0;
+    while k < 300 {
+        d.push_with(&normal(k), Some(&speech_mod(k)), b);
+        k += 1;
+    }
+    (d, k)
+}
+
+/// Pushes `n` frames made by `make(k, j)` (`j` counts from 0 in this segment) with their
+/// modulation cues, returning the scores of each.
+fn run_mod(
+    d: &mut EventDetector,
+    b: &SpeakerBaseline,
+    k: &mut u64,
+    n: u64,
+    make: fn(u64, u64) -> (FrameFeatures, ModFeatures),
+) -> Vec<EventScores> {
+    let mut out = Vec::new();
+    for j in 0..n {
+        let (f, m) = make(*k, j);
+        out.push(d.push_with(&f, Some(&m), b));
+        *k += 1;
+    }
+    out
+}
+
+fn reason(d: &EventDetector, n: &str) -> f32 {
+    d.last_reasons()
+        .iter()
+        .find(|(name, _)| *name == n)
+        .map_or(-1.0, |r| r.1)
+}
+
+#[test]
+fn push_equals_push_with_none() {
+    let b = warm_baseline();
+    let make = |k: u64| match (k / 50) % 6 {
+        0 => normal(k),
+        1 => shouted(k),
+        2 => consonant(k),
+        3 => whispered(k),
+        4 => screamed(k),
+        _ => pause(k),
+    };
+    let mut a = EventDetector::default();
+    let mut c = EventDetector::default();
+    for k in 0..1200 {
+        let f = make(k);
+        let x = a.push(&f, &b);
+        let y = c.push_with(&f, None, &b);
+        assert_eq!(x, y);
+        assert!(x.cry == 0.0 && x.laugh == 0.0);
+    }
+}
+
+#[test]
+fn one_second_of_regular_laughter_is_a_laugh() {
+    let b = warm_baseline();
+    let (mut d, mut k) = primed_mod(&b);
+    let out = run_mod(&mut d, &b, &mut k, 100, laughing);
+    let last = out.last().copied().unwrap_or_default();
+    assert!(last.laugh > 0.5, "laugh {}", last.laugh);
+    assert!(max_of(&out, |s| s.cry) < 0.3);
+    // The bout rule: not before 400 ms and three syllables.
+    assert!(out.iter().take(40).all(|s| s.laugh <= 0.5));
+    assert!(reason(&d, "laugh.rhythm") > 0.99);
+    assert!(reason(&d, "laugh.regular") > 0.99);
+    assert!(reason(&d, "laugh.breathy") > 0.99);
+}
+
+#[test]
+fn laugh_ends_after_the_exit_time() {
+    let b = warm_baseline();
+    let (mut d, mut k) = primed_mod(&b);
+    run_mod(&mut d, &b, &mut k, 150, laughing);
+    let out = run_mod(&mut d, &b, &mut k, 200, speaking);
+    // A short gap is merged into the event, then it ends.
+    assert!(out.first().is_some_and(|s| s.laugh > 0.5));
+    let last = out.last().copied().unwrap_or_default();
+    assert!(last.laugh < 0.2, "laugh {}", last.laugh);
+}
+
+#[test]
+fn four_seconds_of_sobbing_is_crying() {
+    let b = warm_baseline();
+    let (mut d, mut k) = primed_mod(&b);
+    let out = run_mod(&mut d, &b, &mut k, 400, crying);
+    let last = out.last().copied().unwrap_or_default();
+    assert!(last.cry > 0.5, "cry {}", last.cry);
+    assert!(max_of(&out, |s| s.laugh) < 0.3);
+    // The window rule: not before 2 s of crying evidence.
+    assert!(out.iter().take(200).all(|s| s.cry <= 0.5));
+}
+
+#[test]
+fn crying_survives_speech_inside_the_event() {
+    let b = warm_baseline();
+    let (mut d, mut k) = primed_mod(&b);
+    run_mod(&mut d, &b, &mut k, 400, crying);
+    let out = run_mod(&mut d, &b, &mut k, 150, speaking);
+    assert!(out.iter().all(|s| s.cry > 0.5));
+    let out = run_mod(&mut d, &b, &mut k, 400, speaking);
+    let last = out.last().copied().unwrap_or_default();
+    assert!(last.cry < 0.2, "cry {}", last.cry);
+}
+
+#[test]
+fn one_second_cry_blip_is_not_crying() {
+    let b = warm_baseline();
+    let (mut d, mut k) = primed_mod(&b);
+    let mut out = run_mod(&mut d, &b, &mut k, 100, crying);
+    out.extend(run_mod(&mut d, &b, &mut k, 300, speaking));
+    assert!(max_of(&out, |s| s.cry) < 0.5);
+}
+
+#[test]
+fn irregular_speech_is_neither_laugh_nor_cry() {
+    let b = warm_baseline();
+    let mut d = EventDetector::default();
+    let mut k = 0;
+    let out = run_mod(&mut d, &b, &mut k, 2000, speaking);
+    assert!(max_of(&out, |s| s.laugh) < 0.2);
+    assert!(max_of(&out, |s| s.cry) < 0.2);
+    assert!(max_of(&out, |s| s.shout) < 0.2);
+    assert!(max_of(&out, |s| s.scream) < 0.2);
+}
+
+#[test]
+fn roughness_makes_a_high_voice_a_scream_sooner() {
+    let first_above = |s: &[EventScores]| s.iter().position(|x| x.scream > 0.5);
+    let b = warm_baseline();
+    let (mut d, mut k) = primed_mod(&b);
+    let rough = run_mod(&mut d, &b, &mut k, 60, high_rough);
+    assert!(reason(&d, "scream.rough") > 0.99);
+    let (mut e, mut j) = primed_mod(&b);
+    let smooth = run_mod(&mut e, &b, &mut j, 60, high_smooth);
+    let with = first_above(&rough);
+    let without = first_above(&smooth);
+    assert!(with.is_some(), "scream {}", max_of(&rough, |s| s.scream));
+    assert!(with.is_some_and(|i| without.is_none_or(|n| n > i)));
+}
+
+#[test]
+fn roughness_without_high_pitch_is_not_a_scream() {
+    fn rough_normal(k: u64, _j: u64) -> (FrameFeatures, ModFeatures) {
+        (
+            normal(k),
+            ModFeatures {
+                roughness: 0.7,
+                ..speech_mod(k)
+            },
+        )
+    }
+    let b = warm_baseline();
+    let (mut d, mut k) = primed_mod(&b);
+    let out = run_mod(&mut d, &b, &mut k, 100, rough_normal);
+    assert!(max_of(&out, |s| s.scream) < 0.2);
+}
+
+#[test]
+fn reset_clears_state_with_modulation() {
+    let b = warm_baseline();
+    let (mut d, mut k) = primed_mod(&b);
+    run_mod(&mut d, &b, &mut k, 400, crying);
+    run_mod(&mut d, &b, &mut k, 150, laughing);
+    d.reset();
+    let mut fresh = EventDetector::default();
+    for j in 0..400 {
+        let (f, m) = if j < 200 {
+            speaking(j, j)
+        } else {
+            laughing(j, j)
+        };
+        assert_eq!(
+            d.push_with(&f, Some(&m), &b),
+            fresh.push_with(&f, Some(&m), &b)
+        );
+    }
+}
+
+#[test]
+fn same_input_gives_same_output_with_modulation() {
+    let b = warm_baseline();
+    let make = |k: u64| match (k / 300) % 4 {
+        0 => speaking(k, k),
+        1 => crying(k, k),
+        2 => laughing(k, k),
+        _ => high_rough(k, k),
+    };
+    let mut a = EventDetector::default();
+    let mut c = EventDetector::default();
+    let xs: Vec<EventScores> = (0..2400)
+        .map(|k| {
+            let (f, m) = make(k);
+            a.push_with(&f, Some(&m), &b)
+        })
+        .collect();
+    let ys: Vec<EventScores> = (0..2400)
+        .map(|k| {
+            let (f, m) = make(k);
+            c.push_with(&f, Some(&m), &b)
+        })
+        .collect();
     assert_eq!(xs, ys);
 }
