@@ -78,9 +78,9 @@ pub fn is_speech_for(row: &ClipRow, det: usize) -> bool {
     has_any(row, &SPEECH) || (det != 2 && row.classes.iter().any(|c| c == ACTED))
 }
 /// Number of `f32` values per recorded frame.
-pub const REC_LEN: usize = 25;
+pub const REC_LEN: usize = 27;
 /// File magic of a dump.
-const MAGIC: &[u8; 8] = b"MGEVDMP1";
+const MAGIC: &[u8; 8] = b"MGEVDMP2";
 /// The `f32` that stands for `None` in a dump (a NaN with a payload no arithmetic produces).
 const NONE_BITS: u32 = 0x7fc0_dead;
 
@@ -279,6 +279,8 @@ pub fn encode(x: &EventInput) -> [f32; REC_LEN] {
         m.breath_strength,
         f32::from(m.bursts_4s),
         m.burst_mean_ms,
+        x.er,
+        x.cpps_all,
     ]
 }
 
@@ -303,8 +305,10 @@ pub fn decode(r: &[f32; REC_LEN]) -> EventInput {
         voicing_p: r[3],
         f0_st: unopt(r[4]),
         hf_ratio: r[5],
+        er: r[25],
         flatness: r[6],
         has_cpps: r[7] > 0.5,
+        cpps_all: r[26],
         warm: r[8] > 0.5,
         level: unopt(r[9]),
         cpps_z: unopt(r[10]),
@@ -1202,6 +1206,10 @@ pub fn coords() -> Vec<Coord> {
         coord!(4, restricted_quiet_db, [3.0, 6.0, 10.0, 15.0]),
         coord!(4, restricted_hold_ms, [1000.0, 1500.0, 2000.0, 2500.0]),
         coord!(4, restricted_cold_cap, [0.6, 0.75, 0.9, 1.0]),
+        coord!(4, whisper_cpps_drop_lo_db, [1.0, 2.0, 3.0, 4.0]),
+        coord!(4, whisper_cpps_drop_hi_db, [3.0, 4.0, 5.0, 6.0]),
+        coord!(4, whisper_er_rise_lo_db, [-5.0, 0.0, 5.0, 10.0, INF]),
+        coord!(4, whisper_er_rise_hi_db, [5.0, 10.0, 15.0, 20.0]),
         coord!(0, cry_prior_st, [INF, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0]),
         coord!(0, cry_sob_release_ms, [0.0, 500.0, 1000.0, 2000.0, 3000.0]),
         coord!(0, cry_abs_lo_st, [-2.0, 0.0, 2.0, 4.0, 6.0, 8.0]),
@@ -1230,6 +1238,7 @@ pub fn valid(c: &EventConfig) -> bool {
         (c.shout_hammarberg_lo_db, c.shout_hammarberg_hi_db),
         (c.shout_hf_lo, c.shout_hf_hi),
         (c.restricted_flat_lo, c.restricted_flat_hi),
+        (c.whisper_cpps_drop_lo_db, c.whisper_cpps_drop_hi_db),
         (c.scream_rel_lo_st, c.scream_rel_hi_st),
         (c.scream_abs_lo_st, c.scream_abs_hi_st),
         (c.scream_rough_lo, c.scream_rough_hi),
@@ -1243,7 +1252,10 @@ pub fn valid(c: &EventConfig) -> bool {
         (c.cry_f0_lo_st, c.cry_f0_hi_st),
         (c.cry_abs_lo_st, c.cry_abs_hi_st),
     ];
-    pairs.iter().all(|(lo, hi)| lo < hi) && c.cry_exit <= c.cry_enter
+    pairs.iter().all(|(lo, hi)| lo < hi)
+        && c.cry_exit <= c.cry_enter
+        && (!c.whisper_er_rise_lo_db.is_finite()
+            || c.whisper_er_rise_lo_db < c.whisper_er_rise_hi_db)
 }
 
 /// Replays every clip with `cfg` and returns the detector metrics.

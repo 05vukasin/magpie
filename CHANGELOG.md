@@ -22,6 +22,23 @@ All notable changes to magpie are listed here. The format follows
 
 ### Changed
 
+- **Crying rule reads only evidence close to the crying event** (numeric change): the
+  stress rule "crying detected" now reads the crying score only above 0.45 (1.8 s of the 2 s
+  needed to start the event), 0 below; the growing score of shorter, sub-threshold crying
+  evidence had raised the stress of a calm caller. The call-score floors are unchanged.
+  Staged calls (phone channel): call-score error 15.7 to 14.1, band hits 10 to 11 of 18,
+  separation 23.6 to 23.2, strong turns read calm unchanged.
+- **Whisper cue for possibly restricted speech** (new `FrameFeatures` fields `er` and
+  `cpps_all`, `SpectralFeatures::er`, `EventInput` fields `er` and `cpps_all`, `EventConfig`
+  fields `whisper_*`; breaking for struct literals): a frame also counts as whisper-like when
+  its CPPS drops 2 to 4 dB under the speaker's running CPPS and its energy ratio (2.5 to
+  3.4 kHz over 0.3 to 1 kHz, after Carlin et al. 2006) rises 5 to 15 dB over the speaker's
+  running ratio, voiced or not; it needs 1 s of the speaker's voiced frames first. Level
+  (loudness-normalised) whisper after the speaker's neutral reading: 0 to 33 % of sentences
+  through the phone channel (0 to 41 % clean), with no neutral, angry or sleepy sentence
+  flagged. See `docs/calibration.md`.
+- **Event dump format** (`calib events-dump`): 27 values per frame (adds `er`, `cpps_all`),
+  file magic `MGEVDMP2`; dumps written before are not readable and must be made again.
 - **Crying detector reads a caller who cries from the first word** (numeric change; new
   `EventConfig` fields `cry_prior_st`, `cry_abs_lo_st`, `cry_abs_hi_st`,
   `cry_sob_release_ms`, `cry_pitch_weight`, breaking for `EventConfig` literals): the pitch

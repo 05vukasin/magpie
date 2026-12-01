@@ -360,15 +360,88 @@ On the staged calls (phone channel, evaluation only, not in the repository): sep
 4 of 69 both; lag-aware separation 20.8 to 24.1 and strong read calm 5 to 4 of 69. Crying
 onsets: 2 in the 2 crying calls (0 before) and 4 in the 16 others (1 before), 2 of them in a
 fear-to-scream call. One calm call loses its band (error 13.7 to 42.7): crying evidence below
-the event threshold raises its stress through the crying rule. Engine speed (4.1 ms per s of
-audio) and peak memory (8.3 MB) are unchanged.
+the event threshold raises its stress through the crying rule (fixed since, see
+[Crying rule input](#crying-rule-input)). Engine speed (4.1 ms per s of audio) and peak memory
+(8.3 MB) are unchanged.
+
+### Crying rule input
+
+Before a crying event starts, the crying score grows with the time the frame evidence has
+held (0.5 at the 2 s entry time). The stress rule "crying detected" read that growing score,
+so a few seconds of sub-threshold evidence raised a calm caller's stress. The rule now reads the
+crying score only above 0.45 (1.8 s of the 2 s), and 0 below; the call-score floors, which
+count only the event itself, are unchanged. Staged calls (phone channel, evaluation only):
+
+| Rule input | Separation | Call-score error | Band hits | Strong read calm | Lag-aware separation | The calm call |
+|------------|-----------:|-----------------:|----------:|-----------------:|---------------------:|--------------:|
+| score (before) | 23.6 | 15.7 | 10 / 18 | 4 / 69 | 24.1 | 42.7 |
+| cry, shout and scream from 0.5 | 22.6 | 16.3 | 11 / 18 | 5 / 69 | 22.9 | 12.4 |
+| cry from 0.5 | 23.1 | 14.1 | 11 / 18 | 4 / 69 | 23.4 | 13.8 |
+| **cry from 0.45 (kept)** | **23.2** | **14.1** | **11 / 18** | **4 / 69** | **23.6** | **13.8** |
+| cry from 0.4 | 23.6 | 14.3 | 10 / 18 | 4 / 69 | 24.0 | 17.4 |
+
+Gating shouting and screaming too cost separation and one more strong turn read as calm: their
+score before the event is held at 0.5 during the hold time and is real evidence on strong
+turns. From 0.5 the two crying calls lose their onset evidence (separation -2.1 %). The clean
+held-out stress metrics of CREMA-D and Emo-DB do not change (ordinal 0.370 and 0.442, AUC 0.727
+and 0.734; lag-aware 0.451 and 0.649).
+
+### Whisper cue
+
+Whispered frames of a loudness-normalised recording keep the speaker's level and often a
+voicing probability of 0.3 to 0.6, so the unvoiced, flat and quiet cues miss them. Two cues
+after Carlin et al. (2006) were added to the frame features: the energy ratio `er` (2.5 to
+3.4 kHz over 0.3 to 1 kHz, their ratio moved inside the phone band) and the CPPS of every frame
+`cpps_all` (the front end already computed it on unvoiced frames; the cepstrum whitens the
+spectrum, as their LPC residual does). Measured on the dumps (phone channel):
+
+- per unvoiced frame neither separates whisper from speech: unvoiced consonants are just as
+  aperiodic and bright (median CPPS 6.1 to 6.2 dB for whisper, 6.5 to 7.4 dB for speech);
+- on the frames the pitch tracker calls voiced they do: Thorsten whisper CPPS 6.5 dB against
+  8.9 dB neutral, energy ratio -16 dB against -33 dB. So the cue reads every speech frame,
+  voiced or not;
+- absolute values depend on the speaker and channel (absolute CPPS fired on 57 % of the Emo-DB
+  calls, an absolute energy ratio on no whisper of the darker Thorsten voice), so both are
+  measured against the speaker's running means over voiced frames (1 s of voiced frames
+  first): `min(CPPS drop, energy ratio rise)`, fuzzy OR with the former frame membership,
+  then the same 2 s in 3 s window.
+
+FSD50K whispering clips are all cold starts, with no ordinary speech of the speaker before
+them, so the FIT positives cannot set the speaker-relative thresholds. They were chosen on the
+FIT negatives only: the most permissive point of a grid (CPPS drop from 2, 3 or 4 dB, energy
+ratio rise from -5, 0 or 5 dB) that adds no FIT CREMA-D call and keeps false alarms under the 0.3 per minute
+ceiling: CPPS drop 2 to 4 dB, energy ratio rise 5 to 15 dB. More permissive points fired on 5
+to 51 % of the FIT CREMA-D calls. One FIT Emo-DB call (3 minutes of acted speech) fires once on
+every setting until the cue is off. A cold-start form (no clearly periodic frame in 3 s of
+speech) found FSD50K whisper on 38 to 45 % of clips but speech on 22 to 40 % and breathing on
+26 to 36 %; it was not kept.
+
+Full engine runs (restricted speech; recall / specificity / false alarms per minute of speech):
+
+| Set | Channel | Before | After |
+|-----|---------|--------|-------|
+| FIT (FSD50K whispers, cold) | phone | 4/185, 99.6 %, 0.02 | 4/185, 99.5 %, 0.02 |
+| FIT | clean | 3/185, 99.4 %, 0.03 | 3/185, 99.3 %, 0.05 |
+| HELD-OUT (35 FSD50K whispers, cold) | phone | 0/35, 99.5 %, 0.02 | 0/35, 99.0 %, 0.03 |
+| HELD-OUT | clean | 0/35, 99.0 %, 0.08 | 0/35, 98.9 %, 0.08 |
+| Thorsten whisper after 12 s of neutral reading | phone | 0 / 99 | 33 / 99 |
+| Thorsten whisper | clean | 0 / 99 | 41 / 99 |
+| Thorsten neutral, angry, sleepy | both | 0 / 300 | 0 / 300 |
+
+Held-out clips that fire through the phone channel: speech 2.4 to 3.1 %, laughing 1.0 to
+1.9 %, screaming 0 to 2.0 %, shouting 1.1 to 2.2 %, sigh / gasp / breathing 4.8 % (unchanged),
+acted calls and BERSt phrases 0 % (unchanged). The other detectors and the staged calls are
+unchanged (the restricted score feeds the never-calm guard; no staged turn changed). Engine
+speed 4.33 to 4.37 ms per s of audio (+1 %), peak memory 8.25 to 8.30 MB.
 
 ### Limits
 
 - Crying recall stays low (3 of 44 FIT and 1 of 9 HELD-OUT adult clips through the phone
   channel, 2 of 44 and 1 of 9 clean): the detector is tuned to almost never fire on speech. Real adult crying over the phone, recorded with
   consent, is needed to go further.
-- The restricted-speech detector finds almost no whisper on these sets; a phone-band whisper
-  cue that does not rely on level is still to be designed.
+- Restricted speech: the whisper cue needs about 1 s of the caller's ordinary voiced speech
+  first, so a caller who whispers from the first word is still missed (0 of 35 held-out
+  FSD50K whispers, all cold starts). Its thresholds rest on one whispering speaker (Thorsten,
+  a check set) and on negatives; real whispered calls are needed to set them.
 - Shouting from a cold start (FSD50K) is almost never found: every shout cue is relative to
   the speaker's baseline, which a cold start learns from the shout itself.
