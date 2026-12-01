@@ -22,6 +22,19 @@ All notable changes to magpie are listed here. The format follows
 
 ### Changed
 
+- **Possibly restricted speech must be sustained** (numeric change in `Frame::restricted_speech`
+  and `Reading::constrained`, so in the call score's restricted-speech seconds and alert; no
+  stress change): the constrained rules read the last second of a speaker's frames, which at
+  the end of every sentence also covers room tone or line noise the pause detector misses, so
+  they passed 0.5 for a few steps on most ordinary sentences. The reported value is now the
+  step's degree capped by how much of the last 3 s of read steps it held above 0.5
+  (`ramp_up(share, 0.6, 0.8)`, about 2 s). Synthetic held-out calls through the phone channel:
+  calm turns flagged restricted 662 to 10 of 949, whispered turns still 9 of 9; stress and
+  call scores unchanged. The never-calm guard still reads the step's own degree.
+- **`magpie-cli eval` counts an event detection only above 0.5** (was: at 0.5 or above), as the
+  engine, the score floors and `calib events-eval` do: shouting and screaming are held at
+  exactly 0.5 while their hold time runs, which is not an event yet. Scream onsets on the
+  synthetic held-out calls (no screams in them) 1,218 to 6, shout onsets 749 to 510.
 - **Crying rule reads only evidence close to the crying event** (numeric change): the
   stress rule "crying detected" now reads the crying score only above 0.45 (1.8 s of the 2 s
   needed to start the event), 0 below; the growing score of shorter, sub-threshold crying

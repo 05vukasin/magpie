@@ -445,3 +445,72 @@ speed 4.33 to 4.37 ms per s of audio (+1 %), peak memory 8.25 to 8.30 MB.
   a check set) and on negatives; real whispered calls are needed to set them.
 - Shouting from a cold start (FSD50K) is almost never found: every shout cue is relative to
   the speaker's baseline, which a cold start learns from the shout itself.
+
+## Restricted speech and event counts on ordinary speech
+
+The second evaluation set ([evaluation](evaluation.md#second-primary-evaluation-eval2): held-out
+CREMA-D, Emo-DB, BERSt and Thorsten speakers in synthetic calls, phone channel) showed two
+false-alarm problems that the clip sets could not: possibly restricted speech on 662 of 949
+calm turns, and 1,218 scream onsets in a set with no screams.
+
+### Restricted speech held over 3 s
+
+Every one of the 662 calm turns was flagged through the constrained rules (C1 to C4 of the
+deviation rule base), none through the restricted-speech event. The rules read the last second
+of the speaker's frames, and at the edges of every sentence that second holds speech followed
+or preceded by room tone. The room tone is often not a pause: after the phone channel's gain
+control lifts it during the silence it sits 1 to 3 dB above the noise floor plus the 9 dB
+margin, and digital silence between clips pins the floor of the minimum statistic far below
+it. So for 3 to 6 steps (0.3 to 0.6 s) at each sentence edge the "speech" of the last second is
+mostly unvoiced, still modulated by the speech-to-tone transition, and 12 to 18 dB under the
+speaker's voiced level: whisper-like by C1 and C2, hushed by C3. A whisper or a hushed voice is
+sustained instead: on the whispered turns of the set the degree is above 0.5 on almost every
+step.
+
+The engine now reports the constrained degree capped by `ramp_up(share, 0.6, 0.8)`, `share`
+being the part of the last 3 s of read steps (before the current one) on which the degree was
+above 0.5, so about 2 s of whisper-like speech must come first. This changes what is reported
+(`Frame::restricted_speech`, `Reading::constrained` and the call score's restricted-speech
+seconds and alert); the never-calm guard inside the rules still reads the step's own degree.
+
+| Set (phone channel) | Calm turns flagged restricted, before | After | Whispered turns flagged |
+|---------------------|---------------------------------------:|------:|------------------------:|
+| eval2, CREMA-D | 532 / 635 | 8 / 635 | - |
+| eval2, BERSt | 100 / 268 | 0 / 268 | - |
+| eval2, Emo-DB | 14 / 19 | 0 / 19 | - |
+| eval2, Thorsten | 16 / 27 | 2 / 27 | 9 / 9 before and after |
+| staged calls (evaluation only) | 32 / 103 | 3 / 103 | - |
+
+Stress, separation, call scores and band hits are bit-identical on both sets, and the clip
+metrics of the event detectors do not change (the restricted-speech event is not involved).
+
+Two alternatives were measured and not kept:
+
+- **Digital silence out of the noise floor** (frames under -60 dBFS no longer set the minimum
+  statistic): calm turns flagged 662 to 654 only, because the lifted room tone stays above the
+  margin; call-score error +1.6 % on eval2.
+- **The sustained value in the never-calm guard too**: separation 12.6 to 18.0 on eval2 and
+  23.2 to 25.7 on the staged calls, but strong turns read as calm rose from 1 to 35 (eval2,
+  mostly CREMA-D sadness) and from 4 to 8 (staged). On acted sad and fearful turns the
+  sentence-edge guard is what keeps the stress out of calm today; their other cues match the
+  neutral turns in the rules. A sadness or withdrawn cue is needed before the guard can
+  require sustained evidence. The calm turns' mean stress therefore stays near 47 on eval2.
+
+### Scream and shout counts
+
+The evaluation harness counted a detection when an event score reached 0.5. Shouting and
+screaming are held at exactly 0.5 while their hold time runs, which is not an event (the engine,
+the call-score floors and `calib events-eval` all use "above 0.5"), so every short pitch spike
+counted. Counted above 0.5, eval2 has 6 scream onsets in all (on BERSt shouted or
+strongly emotional turns and CREMA-D anger) and the shout detector fires on 75 of 104 shouted
+BERSt turns and on 7 of 242 neutral BERSt turns, 0 of 608 neutral CREMA-D turns, 0 of 19
+Emo-DB and 0 of 27 Thorsten neutral turns; acted anger is often shouted (CREMA-D anger at
+unspecified intensity 62 of 113 turns) and is not a negative of the shout detector.
+
+The pending plateau itself still feeds the stress rule "screaming detected" (0.5 reads as 0.67
+"yes"): screaming reaches it on 173 of 608 neutral CREMA-D turns and 23 of 27 Thorsten neutral
+turns, from one or two frames where a pitch error meets a consonant. Letting the pending score
+grow with the time its entry condition held (0.5 only at the entry time) raised the eval2
+separation by 9 % but the call-score error by 6 % (eval2) and 11 % (staged): the strong calls
+lose peaks that rested on these plateaus. It was not kept; an octave check inside the scream
+pitch path should come first.
