@@ -6,6 +6,11 @@ All notable changes to magpie are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.1] - 2026-12-01
+
+First pre-release. Everything below this line up to the start of the file history ships in it.
+All thresholds are provisional; bands are a vocal distress level, not a risk assessment.
+
 ### Added
 
 - **WAV reader at any sample rate**: `magpie-cli` reads WAV files at 4 to 384 kHz; rates
