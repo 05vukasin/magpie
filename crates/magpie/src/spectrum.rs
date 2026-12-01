@@ -20,6 +20,10 @@
 //! - **hammarberg**: peak `L` in [300, 2000) minus peak `L` in [2000, 3400], dB (eGeMAPS uses
 //!   0 to 2 kHz and 2 to 5 kHz). Falls with effort.
 //! - **`hf_ratio`**: `E[2000, 3400] / E[300, 3400]`, 0 to 1.
+//! - **`er`**: `10 log10(E[2500, 3400] / E[300, 1000))`, dB: the energy ratio of the
+//!   unsupervised whisper detector of Carlin et al. (2006, above 2.5 kHz over below 1 kHz),
+//!   moved inside the phone band. It rises when the voice loses its glottal source (whisper)
+//!   and falls with phonation (research/whispering.md).
 //! - **flatness**: geometric over arithmetic mean of `P + 1e-12`, 0 to 1 (digital silence is 1).
 //! - **centroid**: power-weighted mean frequency, Hz.
 //! - **rolloff**: lowest bin frequency at which the cumulative band energy reaches
@@ -73,6 +77,9 @@ pub const ALPHA_SPLIT_HZ: f32 = 1000.0;
 pub const HAMMARBERG_SPLIT_HZ: f32 = 2000.0;
 /// Lower edge of the high band of [`SpectralFeatures::hf_ratio`], Hz.
 pub const HF_HZ: f32 = 2000.0;
+/// Lower edge of the high band of [`SpectralFeatures::er`], Hz (its low band is the low band
+/// of the alpha ratio, up to [`ALPHA_SPLIT_HZ`]).
+pub const ER_HZ: f32 = 2500.0;
 /// Share of the energy for the roll-off frequency.
 pub const ROLLOFF: f32 = 0.85;
 /// Frames averaged by the CPPS time smoothing.
@@ -302,6 +309,8 @@ pub struct SpectralFeatures {
     pub hammarberg: f32,
     /// 0 to 1.
     pub hf_ratio: f32,
+    /// dB, high (2.5 to 3.4 kHz) over low (0.3 to 1 kHz).
+    pub er: f32,
     /// 0 to 1.
     pub flatness: f32,
     /// Hz.
@@ -318,6 +327,7 @@ struct Bins {
     alpha: usize,
     hamm: usize,
     hf: usize,
+    er: usize,
 }
 
 const DF: f64 = SAMPLE_RATE as f64 / NFFT as f64;
@@ -347,6 +357,7 @@ fn band_features(p: &[f32], b: Bins, rolloff: f64) -> SpectralFeatures {
     let floor_db = 10.0 * EPS.log10();
     let (mut total, mut low_a, mut high_a, mut hf, mut num_c, mut ln_sum) =
         (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+    let mut high_er = 0f64;
     let (mut max_lo, mut max_hi) = (floor_db, floor_db);
     let (mut sx, mut sy, mut sxx, mut sxy) = (0f64, 0f64, 0f64, 0f64);
     let mut n = 0f64;
@@ -363,6 +374,9 @@ fn band_features(p: &[f32], b: Bins, rolloff: f64) -> SpectralFeatures {
         }
         if k >= b.hf {
             hf += pk;
+        }
+        if k >= b.er {
+            high_er += pk;
         }
         if k < b.hamm {
             max_lo = max_lo.max(l);
@@ -384,6 +398,7 @@ fn band_features(p: &[f32], b: Bins, rolloff: f64) -> SpectralFeatures {
             alpha: 0.0,
             hammarberg: 0.0,
             hf_ratio: 0.0,
+            er: 0.0,
             flatness: 1.0,
             centroid: 0.0,
             rolloff: 0.0,
@@ -412,6 +427,7 @@ fn band_features(p: &[f32], b: Bins, rolloff: f64) -> SpectralFeatures {
         alpha: (10.0 * ((low_a + EPS) / (high_a + EPS)).log10()) as f32,
         hammarberg: (max_lo - max_hi) as f32,
         hf_ratio: (hf / (total + EPS)) as f32,
+        er: (10.0 * ((high_er + EPS) / (low_a + EPS)).log10()) as f32,
         flatness: (gm / am).clamp(0.0, 1.0) as f32,
         centroid: (num_c / (total + EPS)) as f32,
         rolloff: roll as f32,
@@ -457,6 +473,7 @@ impl Spectrum {
             alpha: inside(bin_ceil(cfg.alpha_split_hz)),
             hamm: inside(bin_ceil(cfg.hammarberg_split_hz)),
             hf: inside(bin_ceil(cfg.hf_hz)),
+            er: inside(bin_ceil(ER_HZ)),
         };
         let rolloff = if cfg.rolloff.is_finite() {
             f64::from(cfg.rolloff.clamp(0.01, 1.0))

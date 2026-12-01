@@ -32,10 +32,12 @@ fn frame(k: u64, db: f32, voiced: bool, pause: bool) -> FrameFeatures {
         alpha: 8.0,
         hammarberg: 12.0,
         hf_ratio: 0.15,
+        er: -20.0,
         flatness: 0.12,
         centroid: 1200.0,
         rolloff: 2400.0,
         cpps: voiced.then_some(12.0),
+        cpps_all: if voiced { 12.0 } else { 2.0 },
     }
 }
 

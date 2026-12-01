@@ -17,11 +17,19 @@
 //!   [`magpie::score::call_score`] run over the labels' expected stress as a 10 Hz track;
 //!   absolute error and whether the band matches;
 //! - **vocal events**: onsets of cry, shout and scream detections against labelled turns;
+//! - **restricted speech and low arousal**: turns labelled `restricted` (whispered) or
+//!   `low_arousal` (sleepy) that the engine flagged on at least one frame, restricted turns
+//!   read as calm, and calm turns flagged by mistake;
 //! - **cost**: seconds of audio, wall time of the engine work and milliseconds per second of
 //!   audio.
 //!
 //! With `--phone <profile>` every call's audio first goes through the simulated telephone
 //! channel of [`crate::phone`]; the report records the profile and the table names it.
+//!
+//! `magpie-cli eval2` runs the same measures on the second primary set (held-out acted
+//! speakers assembled into calls by `train/build_eval2.py`), adds totals per label source,
+//! and prints the acceptance metrics of that set and of the staged calls; [`compare`] is the
+//! acceptance rule (both sets must agree, see docs/evaluation.md).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -112,6 +120,14 @@ pub struct LabelTurn {
     /// The turn is screamed.
     #[serde(default)]
     pub scream: Option<bool>,
+    /// The turn is restricted speech (for example whispered): it should be flagged as
+    /// possibly restricted and never read as calm.
+    #[serde(default)]
+    pub restricted: Option<bool>,
+    /// The turn is low-arousal speech (for example sleepy or flat): it should be flagged as
+    /// low arousal.
+    #[serde(default)]
+    pub low_arousal: Option<bool>,
 }
 
 /// Parses a label file.
@@ -451,11 +467,104 @@ impl Cost {
     }
 }
 
+/// The flags of one engine frame that the restricted and low-arousal metrics need.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlagPoint {
+    /// End of the frame, seconds.
+    pub t: f64,
+    /// Speaker of the frame.
+    pub speaker: u32,
+    /// The frame was flagged as possibly restricted speech.
+    pub restricted: bool,
+    /// The frame was flagged as low arousal (evidence above [`LOW_AROUSAL_ON`]).
+    pub low_arousal: bool,
+}
+
+/// Low-arousal evidence above this counts as flagged (the engine's own threshold).
+pub const LOW_AROUSAL_ON: f32 = 0.5;
+
+/// Whether any frame of `speaker` that ends inside `(start, end + TURN_TAIL_S]` has the flag
+/// picked by `pick`.
+pub fn turn_flagged(
+    points: &[FlagPoint],
+    start: f64,
+    end: f64,
+    speaker: u32,
+    pick: impl Fn(&FlagPoint) -> bool,
+) -> bool {
+    points
+        .iter()
+        .filter(|p| p.speaker == speaker && p.t > start && p.t <= end + TURN_TAIL_S)
+        .any(pick)
+}
+
+/// Restricted-speech and low-arousal turns: how many are labelled, how many the engine
+/// flagged, and how often calm turns were flagged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flags {
+    /// Turns labelled restricted.
+    pub restricted_turns: usize,
+    /// Of those, turns with at least one frame flagged as possibly restricted speech.
+    pub restricted_hits: usize,
+    /// Of those, turns whose plain turn stress is below [`READ_CALM_BELOW`] (read as calm).
+    pub restricted_read_calm: usize,
+    /// Turns labelled low arousal.
+    pub low_arousal_turns: usize,
+    /// Of those, turns with at least one frame flagged as low arousal.
+    pub low_arousal_hits: usize,
+    /// Calm turns.
+    pub calm_turns: usize,
+    /// Calm turns with at least one frame flagged as possibly restricted speech.
+    pub calm_restricted: usize,
+    /// Calm turns with at least one frame flagged as low arousal.
+    pub calm_low_arousal: usize,
+}
+
+impl Flags {
+    fn add(&mut self, o: Flags) {
+        self.restricted_turns += o.restricted_turns;
+        self.restricted_hits += o.restricted_hits;
+        self.restricted_read_calm += o.restricted_read_calm;
+        self.low_arousal_turns += o.low_arousal_turns;
+        self.low_arousal_hits += o.low_arousal_hits;
+        self.calm_turns += o.calm_turns;
+        self.calm_restricted += o.calm_restricted;
+        self.calm_low_arousal += o.calm_low_arousal;
+    }
+}
+
+/// The restricted and low-arousal counts of one call: `labels` are the label turns and
+/// `results` the measured turns, in the same order.
+pub fn turn_flags(labels: &[LabelTurn], results: &[TurnResult], points: &[FlagPoint]) -> Flags {
+    let mut f = Flags::default();
+    for (l, r) in labels.iter().zip(results) {
+        let restricted = turn_flagged(points, r.start, r.end, r.speaker_id, |p| p.restricted);
+        let low = turn_flagged(points, r.start, r.end, r.speaker_id, |p| p.low_arousal);
+        if l.restricted == Some(true) {
+            f.restricted_turns += 1;
+            f.restricted_hits += usize::from(restricted);
+            f.restricted_read_calm += usize::from(r.stress.is_some_and(|v| v < READ_CALM_BELOW));
+        }
+        if l.low_arousal == Some(true) {
+            f.low_arousal_turns += 1;
+            f.low_arousal_hits += usize::from(low);
+        }
+        if r.class == TurnClass::Calm {
+            f.calm_turns += 1;
+            f.calm_restricted += usize::from(restricted);
+            f.calm_low_arousal += usize::from(low);
+        }
+    }
+    f
+}
+
 /// The evaluation of one call.
 #[derive(Debug, Clone, Serialize)]
 pub struct CallReport {
     /// Name of the label file without `.json`.
     pub name: String,
+    /// Where the recording comes from, as labelled.
+    pub source: Option<String>,
     /// The audio file analysed.
     pub audio: PathBuf,
     /// Every true turn with its measured stress.
@@ -476,6 +585,8 @@ pub struct CallReport {
     pub band_hit: Option<bool>,
     /// Vocal events.
     pub events: Events,
+    /// Restricted-speech and low-arousal turns.
+    pub flags: Flags,
     /// Number of frames the engine produced.
     pub frames: usize,
     /// Cost of the engine work.
@@ -505,6 +616,7 @@ pub fn evaluate_call(
 
     let mut points: Vec<StressPoint> = Vec::new();
     let mut events: Vec<(u32, EventScores)> = Vec::new();
+    let mut flag_points: Vec<FlagPoint> = Vec::new();
     let started = Instant::now();
     let mut engine = Engine::new(EngineConfig::default());
     drive(&mut engine, &audio.samples, &segments, |f| {
@@ -514,6 +626,12 @@ pub fn evaluate_call(
             stress: f.stress,
         });
         events.push((f.speaker, f.events));
+        flag_points.push(FlagPoint {
+            t: crate::ms_to_s(f.t_ms),
+            speaker: f.speaker,
+            restricted: f.restricted_speech,
+            low_arousal: f.low_arousal.is_some_and(|v| v > LOW_AROUSAL_ON),
+        });
     });
     let measured = engine.call_score_at(audio_end_ms(audio.samples.len()));
     let wall_s = started.elapsed().as_secs_f64();
@@ -542,8 +660,10 @@ pub fn evaluate_call(
         (Some(e), Some(m)) => Some((m - e.score).abs()),
         _ => None,
     };
+    let flags = turn_flags(&label.turns, &turns, &flag_points);
     CallReport {
         name: name.to_owned(),
+        source: label.source.clone(),
         audio: audio_path.to_path_buf(),
         affect: affect(&turns),
         affect_settled: affect_settled(&turns),
@@ -557,6 +677,7 @@ pub fn evaluate_call(
             detected: count_event_onsets(events.iter().map(|(s, e)| (*s, e))),
             labelled: labelled_events(&label.turns),
         },
+        flags,
         frames: points.len(),
         cost: Cost::new(audio.duration_s(), wall_s),
     }
@@ -585,6 +706,8 @@ pub struct Totals {
     pub band_total: usize,
     /// Vocal events summed over calls.
     pub events: Events,
+    /// Restricted-speech and low-arousal turns summed over calls.
+    pub flags: Flags,
     /// Cost summed over calls.
     pub cost: Cost,
 }
@@ -594,10 +717,12 @@ pub fn totals(reports: &[CallReport], skipped: usize) -> Totals {
     let all_turns: Vec<TurnResult> = reports.iter().flat_map(|r| r.turns.clone()).collect();
     let errors: Vec<f64> = reports.iter().filter_map(|r| r.abs_error).collect();
     let mut events = Events::default();
+    let mut flags = Flags::default();
     let (mut audio_s, mut wall_s) = (0.0, 0.0);
     for r in reports {
         events.detected.add(r.events.detected);
         events.labelled.add(r.events.labelled);
+        flags.add(r.flags);
         audio_s += r.cost.audio_s;
         wall_s += r.cost.wall_s;
     }
@@ -612,6 +737,7 @@ pub fn totals(reports: &[CallReport], skipped: usize) -> Totals {
         band_hits: reports.iter().filter(|r| r.band_hit == Some(true)).count(),
         band_total: reports.iter().filter(|r| r.band_hit.is_some()).count(),
         events,
+        flags,
         cost: Cost::new(audio_s, wall_s),
     }
 }
@@ -929,4 +1055,361 @@ pub fn label_files(dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
 #[must_use]
 pub fn audio_end_ms(samples: usize) -> u64 {
     u64::try_from(samples).unwrap_or(u64::MAX) / 16
+}
+
+// ------------------------------------------------------------------------------------------
+// The second primary evaluation (`magpie-cli eval2`) and the acceptance rule.
+
+/// A change may make separation or call-score error worse by at most this share (2 %).
+pub const ACCEPT_TOLERANCE: f64 = 0.02;
+
+/// One labelled set to evaluate.
+#[derive(Debug, Clone, Copy)]
+pub struct SetRun<'a> {
+    /// Directory of label files (`<name>.json`).
+    pub labels: &'a Path,
+    /// Directory of audio (`<name>.wav` or `<name>-*.wav`).
+    pub audio: &'a Path,
+    /// Directory of decoded copies of encoded audio, when there is one.
+    pub wav_cache: Option<&'a Path>,
+    /// The simulated telephone channel.
+    pub phone: &'a PhoneProfile,
+    /// Settle time of the lag-aware turn stress, seconds.
+    pub settle: f64,
+}
+
+/// The calls of a set built by `train/build_eval2.py`: its `calls/` directory when there is
+/// one, else the directory itself.
+pub fn eval2_calls_dir(dir: &Path) -> PathBuf {
+    let calls = dir.join("calls");
+    if calls.is_dir() {
+        calls
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+/// Evaluates every label of a set, as `magpie-cli eval` does (encoded audio without a decoded
+/// copy is skipped, never decoded). `line` gets the table row of every call, or its skip
+/// reason.
+pub fn evaluate_set(
+    run: &SetRun<'_>,
+    mut line: impl FnMut(&str),
+) -> Result<(Vec<CallReport>, Vec<Skipped>), String> {
+    let files = label_files(run.labels)
+        .map_err(|e| format!("cannot list {}: {e}", run.labels.display()))?;
+    let mut calls = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, path) in files {
+        let attempt = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read the label: {e}"))
+            .and_then(|text| parse_label(&text).map_err(|e| format!("bad label: {e}")))
+            .and_then(|label| {
+                let resolution = resolve_audio(run.audio, run.wav_cache, &name)
+                    .map_err(|e| format!("cannot list {}: {e}", run.audio.display()))?;
+                let wav_path = match resolution {
+                    Resolution::Ready(p) => p,
+                    other => return Err(other.skip_reason().unwrap_or_default()),
+                };
+                let audio = crate::wav::read_wav(&wav_path)
+                    .map_err(|e| format!("{}: {e}", wav_path.display()))?;
+                let audio = run.phone.apply_audio(audio);
+                Ok(evaluate_call(&name, &label, &audio, &wav_path, run.settle))
+            });
+        match attempt {
+            Ok(report) => {
+                line(&table_row(&report));
+                calls.push(report);
+            }
+            Err(reason) => {
+                line(&format!("{name:<24} skipped: {reason}"));
+                skipped.push(Skipped { name, reason });
+            }
+        }
+    }
+    Ok((calls, skipped))
+}
+
+/// The line with the restricted-speech and low-arousal counts of a set.
+pub fn flag_line(f: &Flags) -> String {
+    format!(
+        "{:<24} restricted {}/{} flagged ({} read calm), low arousal {}/{} flagged; calm turns \
+         flagged restricted {}/{}, low arousal {}/{}",
+        "TOTAL flags",
+        f.restricted_hits,
+        f.restricted_turns,
+        f.restricted_read_calm,
+        f.low_arousal_hits,
+        f.low_arousal_turns,
+        f.calm_restricted,
+        f.calm_turns,
+        f.calm_low_arousal,
+        f.calm_turns
+    )
+}
+
+/// Label source of calls without one.
+pub const NO_SOURCE: &str = "(no source)";
+
+/// The totals of the calls of each label source, by source.
+pub fn by_source(reports: &[CallReport]) -> BTreeMap<String, Totals> {
+    let mut groups: BTreeMap<String, Vec<CallReport>> = BTreeMap::new();
+    for r in reports {
+        let key = r.source.clone().unwrap_or_else(|| NO_SOURCE.to_owned());
+        groups.entry(key).or_default().push(r.clone());
+    }
+    groups
+        .into_iter()
+        .map(|(k, v)| (k, totals(&v, 0)))
+        .collect()
+}
+
+/// One line per label source: calls, turns, separation (plain and lag-aware), strong turns
+/// read as calm, call-score error, band hits and, where labelled, the flags.
+pub fn source_rows(groups: &BTreeMap<String, Totals>) -> String {
+    let mut out = String::new();
+    for (source, t) in groups {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let short: String = source.chars().take(48).collect();
+        let _ = write!(
+            out,
+            "{short:<48} calls {:>3} turns {:>5} sep {:>5} lag {:>5} s<30 {}/{} lag {}/{} \
+             err {:>5} hits {}/{}",
+            t.calls,
+            t.turns,
+            opt(t.affect.separation),
+            opt(t.affect_settled.separation),
+            t.affect.strong_read_calm,
+            t.affect.strong.n,
+            t.affect_settled.strong_read_calm,
+            t.affect_settled.strong.n,
+            opt(t.mean_abs_error),
+            t.band_hits,
+            t.band_total
+        );
+        let f = &t.flags;
+        if f.restricted_turns > 0 {
+            let _ = write!(
+                out,
+                " restricted {}/{}",
+                f.restricted_hits, f.restricted_turns
+            );
+        }
+        if f.low_arousal_turns > 0 {
+            let _ = write!(
+                out,
+                " low-arousal {}/{}",
+                f.low_arousal_hits, f.low_arousal_turns
+            );
+        }
+    }
+    out
+}
+
+/// The metrics the acceptance rule looks at, for one set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcceptMetrics {
+    /// The set (`staged` or `eval2`).
+    pub set: String,
+    /// The simulated channel, as described in the table header.
+    pub channel: String,
+    /// Calls evaluated.
+    pub calls: usize,
+    /// Turns evaluated.
+    pub turns: usize,
+    /// Separation of strong and calm turns (plain turn stress).
+    pub sep: Option<f64>,
+    /// The same on the lag-aware turn stress.
+    pub sep_lag: Option<f64>,
+    /// Mean absolute error of the call score.
+    pub mae: Option<f64>,
+    /// Calls whose band matched.
+    pub band_hits: usize,
+    /// Calls with an expected band.
+    pub band_total: usize,
+    /// Strong (distressed) turns read as calm (plain turn stress).
+    pub strong_read_calm: usize,
+    /// The same on the lag-aware turn stress.
+    pub strong_read_calm_lag: usize,
+    /// Strong turns with a reading.
+    pub strong_turns: usize,
+    /// Restricted and low-arousal counts.
+    pub flags: Flags,
+}
+
+/// The acceptance metrics of a set's totals.
+pub fn accept_metrics(set: &str, channel: &str, t: &Totals) -> AcceptMetrics {
+    AcceptMetrics {
+        set: set.to_owned(),
+        channel: channel.to_owned(),
+        calls: t.calls,
+        turns: t.turns,
+        sep: t.affect.separation,
+        sep_lag: t.affect_settled.separation,
+        mae: t.mean_abs_error,
+        band_hits: t.band_hits,
+        band_total: t.band_total,
+        strong_read_calm: t.affect.strong_read_calm,
+        strong_read_calm_lag: t.affect_settled.strong_read_calm,
+        strong_turns: t.affect.strong.n,
+        flags: t.flags,
+    }
+}
+
+/// The `ACCEPT` line of one set: the metrics the acceptance rule and the loop use.
+pub fn accept_line(m: &AcceptMetrics) -> String {
+    let f = &m.flags;
+    format!(
+        "ACCEPT {:<6} sep {} (lag {})  MAE {}  bands {}/{}  strong<30 {}/{} (lag {})  \
+         restricted {}/{} (read calm {})  low-arousal {}/{}  calm flagged {}+{}/{}",
+        m.set,
+        opt(m.sep),
+        opt(m.sep_lag),
+        opt(m.mae),
+        m.band_hits,
+        m.band_total,
+        m.strong_read_calm,
+        m.strong_turns,
+        m.strong_read_calm_lag,
+        f.restricted_hits,
+        f.restricted_turns,
+        f.restricted_read_calm,
+        f.low_arousal_hits,
+        f.low_arousal_turns,
+        f.calm_restricted,
+        f.calm_low_arousal,
+        f.calm_turns
+    )
+}
+
+/// The decision of the acceptance rule for a change.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Verdict {
+    /// The change may be accepted.
+    pub accepted: bool,
+    /// Why not (empty when accepted).
+    pub reasons: Vec<String>,
+    /// Every compared metric, before and after.
+    pub changes: Vec<String>,
+}
+
+fn change_pct(before: f64, after: f64) -> Option<f64> {
+    (before.abs() > f64::EPSILON).then(|| (after - before) / before.abs() * 100.0)
+}
+
+fn change_text(set: &str, what: &str, before: Option<f64>, after: Option<f64>) -> String {
+    let pct = match (before, after) {
+        (Some(b), Some(a)) => change_pct(b, a).map_or_else(String::new, |p| format!(" ({p:+.1}%)")),
+        _ => String::new(),
+    };
+    format!("{set} {what} {} -> {}{pct}", opt(before), opt(after))
+}
+
+/// The acceptance rule: a change is accepted when, on every set (the staged calls and eval2),
+/// the separation does not fall and the call-score error does not rise by more than
+/// [`ACCEPT_TOLERANCE`] of the earlier value, and strong turns read as calm do not go up.
+/// Sets must be the same (same channel, calls and turns) to be compared; a set in one run and
+/// not the other is a reason to refuse.
+pub fn compare(before: &[AcceptMetrics], after: &[AcceptMetrics]) -> Verdict {
+    let mut v = Verdict::default();
+    for a in after {
+        let Some(b) = before.iter().find(|b| b.set == a.set) else {
+            v.reasons.push(format!("{}: not in the baseline", a.set));
+            continue;
+        };
+        let set = a.set.as_str();
+        if b.channel != a.channel {
+            v.reasons.push(format!(
+                "{set}: channel differs ({} against {})",
+                b.channel, a.channel
+            ));
+        }
+        if b.calls != a.calls || b.turns != a.turns {
+            v.reasons.push(format!(
+                "{set}: not the same set ({} calls / {} turns against {} / {})",
+                b.calls, b.turns, a.calls, a.turns
+            ));
+        }
+        v.changes.push(change_text(set, "sep", b.sep, a.sep));
+        v.changes
+            .push(change_text(set, "sep lag-aware", b.sep_lag, a.sep_lag));
+        v.changes.push(change_text(set, "MAE", b.mae, a.mae));
+        v.changes.push(format!(
+            "{set} strong read calm {} -> {}",
+            b.strong_read_calm, a.strong_read_calm
+        ));
+        match (b.sep, a.sep) {
+            (Some(x), Some(y)) if y < x - ACCEPT_TOLERANCE * x.abs() => v.reasons.push(format!(
+                "{set}: separation fell by more than 2 % ({x:.2} -> {y:.2})"
+            )),
+            (Some(_), None) => v
+                .reasons
+                .push(format!("{set}: separation no longer measured")),
+            _ => {}
+        }
+        match (b.mae, a.mae) {
+            (Some(x), Some(y)) if y > x + ACCEPT_TOLERANCE * x.abs() => v.reasons.push(format!(
+                "{set}: call-score error rose by more than 2 % ({x:.2} -> {y:.2})"
+            )),
+            (Some(_), None) => v
+                .reasons
+                .push(format!("{set}: call-score error no longer measured")),
+            _ => {}
+        }
+        if a.strong_read_calm > b.strong_read_calm {
+            v.reasons.push(format!(
+                "{set}: more strong turns read as calm ({} -> {})",
+                b.strong_read_calm, a.strong_read_calm
+            ));
+        }
+    }
+    for b in before {
+        if !after.iter().any(|a| a.set == b.set) {
+            v.reasons
+                .push(format!("{}: in the baseline but not run", b.set));
+        }
+    }
+    v.accepted = v.reasons.is_empty();
+    v
+}
+
+/// The `VERDICT` lines of a comparison.
+pub fn verdict_lines(v: &Verdict) -> String {
+    let mut out = String::new();
+    for c in &v.changes {
+        let _ = writeln!(out, "  {c}");
+    }
+    if v.accepted {
+        out.push_str("VERDICT accepted (both evals agree)");
+    } else {
+        let _ = write!(out, "VERDICT rejected: {}", v.reasons.join("; "));
+    }
+    out
+}
+
+/// Everything `magpie-cli eval2` measured, as written by `--json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Eval2Report {
+    /// The eval2 set.
+    pub eval2: EvalReport,
+    /// Totals of the eval2 calls of each label source.
+    pub by_source: BTreeMap<String, Totals>,
+    /// The staged calls, when they were run too.
+    pub staged: Option<EvalReport>,
+    /// The acceptance metrics of every set that was run.
+    pub acceptance: Vec<AcceptMetrics>,
+    /// The comparison with a baseline report, when one was given.
+    pub verdict: Option<Verdict>,
+}
+
+#[derive(Deserialize)]
+struct Baseline {
+    acceptance: Vec<AcceptMetrics>,
+}
+
+/// The acceptance metrics of an earlier `eval2 --json` report (other fields are ignored).
+pub fn parse_baseline(text: &str) -> Result<Vec<AcceptMetrics>, serde_json::Error> {
+    serde_json::from_str::<Baseline>(text).map(|b| b.acceptance)
 }

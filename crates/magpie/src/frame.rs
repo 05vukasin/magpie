@@ -239,6 +239,8 @@ pub struct FrameFeatures {
     pub hammarberg: f32,
     /// Share of the 300 to 3400 Hz energy above 2 kHz, 0 to 1.
     pub hf_ratio: f32,
+    /// Energy ratio, dB: 2500 to 3400 Hz over 300 to 1000 Hz (whisper raises it).
+    pub er: f32,
     /// Spectral flatness over 300 to 3400 Hz, 0 (tonal) to 1 (flat).
     pub flatness: f32,
     /// Spectral centroid over 300 to 3400 Hz, Hz.
@@ -247,6 +249,10 @@ pub struct FrameFeatures {
     pub rolloff: f32,
     /// Smoothed cepstral peak prominence, dB, on voiced frames.
     pub cpps: Option<f32>,
+    /// The same smoothed cepstral peak prominence on every frame, voiced or not, dB: the
+    /// periodicity of the spectrally whitened signal (whisper keeps it low even where the
+    /// pitch tracker reports a weak f0).
+    pub cpps_all: f32,
 }
 
 /// Perturbation and pause statistics accumulated since the start or the last
@@ -310,10 +316,12 @@ impl Analyzer {
             alpha: s.alpha,
             hammarberg: s.hammarberg,
             hf_ratio: s.hf_ratio,
+            er: s.er,
             flatness: s.flatness,
             centroid: s.centroid,
             rolloff: s.rolloff,
             cpps: if p.voiced { Some(cpps) } else { None },
+            cpps_all: cpps,
         }
     }
 }

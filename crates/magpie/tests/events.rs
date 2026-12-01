@@ -27,6 +27,8 @@ const ALPHA: f32 = 8.0;
 const HAMMARBERG: f32 = 12.0;
 /// Median CPPS, dB.
 const CPPS: f32 = 12.0;
+/// Median energy ratio (2.5 to 3.4 kHz over 0.3 to 1 kHz) of the voiced frames, dB.
+const ER: f32 = -25.0;
 
 /// A small deterministic wobble in -1..1 so the baselines have a spread.
 fn wobble(k: u64) -> f32 {
@@ -49,10 +51,12 @@ fn normal(k: u64) -> FrameFeatures {
         alpha: ALPHA + 0.9 * j,
         hammarberg: HAMMARBERG + 0.9 * j,
         hf_ratio: 0.15 + 0.01 * j,
+        er: ER + 0.9 * j,
         flatness: 0.12 + 0.01 * j,
         centroid: 1200.0,
         rolloff: 2400.0,
         cpps: Some(CPPS + 0.6 * j),
+        cpps_all: CPPS + 0.6 * j,
     }
 }
 
@@ -63,6 +67,8 @@ fn consonant(k: u64) -> FrameFeatures {
         voicing_p: 0.3,
         f0_st: None,
         cpps: None,
+        cpps_all: 5.0,
+        er: -5.0,
         db: DB - 6.0,
         flatness: 0.3,
         hf_ratio: 0.4,
@@ -109,6 +115,36 @@ fn whispered(k: u64) -> FrameFeatures {
         loudness_db: DB - 12.0,
         flatness: 0.45,
         hf_ratio: 0.35,
+        ..normal(k)
+    }
+}
+
+/// Whispered at the speaker's usual level (phone AGC or loudness normalisation took the level
+/// cue away), with a spectrum that is not flat: only the missing periodicity and the brighter
+/// spectrum remain. The pitch tracker still reports a weak f0 on one frame in five.
+fn whispered_level(k: u64) -> FrameFeatures {
+    let voiced = k.is_multiple_of(5);
+    FrameFeatures {
+        voiced,
+        voicing_p: if voiced { 0.55 } else { 0.45 },
+        f0_st: voiced.then_some(F0),
+        cpps: voiced.then_some(6.5),
+        cpps_all: 6.5,
+        er: -8.0,
+        flatness: 0.15,
+        hf_ratio: 0.35,
+        ..normal(k)
+    }
+}
+
+/// Breathy but phonated voice: a little less periodic and a little brighter than usual.
+fn breathy_voice(k: u64) -> FrameFeatures {
+    FrameFeatures {
+        voicing_p: 0.7,
+        cpps: Some(CPPS - 1.5),
+        cpps_all: CPPS - 1.5,
+        er: ER + 3.0,
+        flatness: 0.2,
         ..normal(k)
     }
 }
@@ -252,6 +288,50 @@ fn whisper_before_warm_up_is_weaker() {
     let last = out.last().copied().unwrap_or_default();
     assert!(last.restricted > 0.5, "restricted {}", last.restricted);
     assert!(last.restricted < 0.7, "restricted {}", last.restricted);
+}
+
+#[test]
+fn level_whisper_is_restricted_by_the_whisper_cue() {
+    let b = warm_baseline();
+    let (mut d, mut k) = primed(&b);
+    let out = run(&mut d, &b, &mut k, 300, whispered_level);
+    assert!(out.iter().take(200).all(|s| s.restricted <= 0.5));
+    let last = out.last().copied().unwrap_or_default();
+    assert!(last.restricted > 0.5, "restricted {}", last.restricted);
+    assert!(reason(&d, "restricted.whisper") > 0.99);
+    // Without the whisper cue the unvoiced, quiet and flat cues miss it.
+    let off = EventConfig {
+        whisper_er_rise_lo_db: f32::INFINITY,
+        ..EventConfig::default()
+    };
+    let mut d = EventDetector::new(off);
+    let mut k = 0;
+    run(&mut d, &b, &mut k, 300, normal);
+    let out = run(&mut d, &b, &mut k, 300, whispered_level);
+    assert!(max_of(&out, |s| s.restricted) < 0.2);
+}
+
+#[test]
+fn level_whisper_needs_the_speakers_usual_voice_first() {
+    // Cold start: no running periodicity or energy ratio of the speaker yet.
+    let cold = SpeakerBaseline::default();
+    let mut d = EventDetector::default();
+    let mut k = 0;
+    let out = run(&mut d, &cold, &mut k, 300, whispered_level);
+    assert!(max_of(&out, |s| s.restricted) < 0.2);
+}
+
+#[test]
+fn breathy_voice_and_consonants_are_not_whisper() {
+    let b = warm_baseline();
+    let (mut d, mut k) = primed(&b);
+    let out = run(&mut d, &b, &mut k, 500, breathy_voice);
+    assert!(max_of(&out, |s| s.restricted) < 0.2);
+    // A third of the frames unvoiced, bright and aperiodic (fricatives): far from 2 s in 3 s.
+    let out = run(&mut d, &b, &mut k, 500, |k| {
+        if k % 3 == 0 { consonant(k) } else { normal(k) }
+    });
+    assert!(max_of(&out, |s| s.restricted) < 0.5);
 }
 
 #[test]
@@ -796,8 +876,8 @@ fn sobs_at(f0: f32, k: u64, j: u64) -> (FrameFeatures, ModFeatures) {
     (f, sob_mod(k))
 }
 
-fn max_cry(cfg: EventConfig, b: &SpeakerBaseline, f0: f32) -> f32 {
-    let mut d = EventDetector::new(cfg);
+fn max_cry(cfg: &EventConfig, b: &SpeakerBaseline, f0: f32) -> f32 {
+    let mut d = EventDetector::new(*cfg);
     let mut out = 0.0f32;
     for j in 0..600 {
         let (f, m) = sobs_at(f0, j, j);
@@ -811,13 +891,13 @@ fn crying_from_the_first_word_reads_against_the_population_prior() {
     // The baseline IS the crying voice (21 st, about 340 Hz): no rise over it.
     let b = baseline_at(F0 + CRY_RISE);
     let cfg = EventConfig::default();
-    assert!(max_cry(cfg, &b, F0 + CRY_RISE) > 0.5);
+    assert!(max_cry(&cfg, &b, F0 + CRY_RISE) > 0.5);
     // Measured against the speaker's own baseline only, it is not crying.
     let own_only = EventConfig {
         cry_prior_st: f32::INFINITY,
         ..cfg
     };
-    assert!(max_cry(own_only, &b, F0 + CRY_RISE) <= 0.5);
+    assert!(max_cry(&own_only, &b, F0 + CRY_RISE) <= 0.5);
 }
 
 #[test]
@@ -826,10 +906,10 @@ fn a_rise_inside_the_population_range_is_not_crying_pitch() {
     // so the absolute condition keeps it from counting as crying pitch.
     let b = warm_baseline();
     let cfg = EventConfig::default();
-    assert!(max_cry(cfg, &b, F0 + 5.0) <= 0.5);
+    assert!(max_cry(&cfg, &b, F0 + 5.0) <= 0.5);
     let no_absolute = EventConfig {
         cry_abs_hi_st: f32::INFINITY,
         ..cfg
     };
-    assert!(max_cry(no_absolute, &b, F0 + 5.0) > 0.5);
+    assert!(max_cry(&no_absolute, &b, F0 + 5.0) > 0.5);
 }
