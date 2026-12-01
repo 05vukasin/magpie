@@ -514,3 +514,38 @@ grow with the time its entry condition held (0.5 only at the entry time) raised 
 separation by 9 % but the call-score error by 6 % (eval2) and 11 % (staged): the strong calls
 lose peaks that rested on these plateaus. It was not kept; an octave check inside the scream
 pitch path should come first.
+
+### Calm turns: what holds the stress near 47 (measured, nothing shipped)
+
+The calm turns of eval2 read about 47 on average. A round of measurements looked for changes
+that lower it without reading distressed speech as calm; none passed the acceptance rule, and
+the engine is unchanged. What was learned:
+
+- **The scream plateau is a harmonic-error cue.** On neutral eval2 turns the frames that raise
+  the scream score sit 14 to 20 semitones over the speaker's median (quartiles): the pitch
+  tracker reports two or three times the true f0 when the phone band removes the fundamental
+  (a male voice near 120 Hz reads near 360 Hz). Roughness then reads high too, since the
+  analyzer removes only the roughness explained by the (wrong) f0. Frames of acted anger, fear
+  and sadness show the same pattern, more often, so the plateau carries part of the strong
+  calls' peaks. Requiring the median f0 of the last 500 ms of voiced frames to be raised as
+  well, or cutting frames exactly 12 or 19 semitones over that median, lowered the calm mean by
+  0.5 to 2 points and raised the call-score error by 2 to 10 %.
+- **Sadness after the phone channel** (FIT speakers, `calib dump --phone phone`): acted CREMA-D
+  sadness is not lower in pitch than the speaker's neutral (median pitch deviation -0.9 to
+  +2.0 st against +0.8 st for neutral) and its loudness difference disappears under the gain
+  control. What remains is a lower voiced share of the speech (0.23 to 0.28 against 0.50; Emo-DB
+  0.29 against 0.61) and a lower CPPS than the speaker's usual (-0.4 to -1.3 dB against
+  +0.85 dB). A low voiced share is what the whisper-like rules read, so the never-calm guard is
+  today the main reason acted sad turns stay out of calm.
+- A rule "breathier and less voiced than usual, pitch not raised -> medium" with the guard
+  reading only sustained restricted speech gave the best balance: eval2 separation +35 % and
+  call-score error -1.5 %, staged separation +5.5 %, but strong turns read as calm rose from 1
+  to 11 on eval2 (acted sadness just under 30) and from 4 to 6 on the staged calls (a crying
+  and a fear-to-scream turn, whose only not-calm cue before their events is the guard), and the
+  staged call-score error rose by 2.3 %. A rule on lower pitch with a breathier or slower voice
+  fired on calm staged speech (staged separation -13 %). Counting only unvoiced frames within
+  15 to 20 dB of the speaker's voiced level in the voiced share (so room tone at sentence edges
+  stops reading as little voicing) moved the calm mean by less than one point.
+
+`calib dump` takes `--phone` (as `eval` does) so the rule inputs of the FIT speakers can be
+read through the simulated telephone channel.
