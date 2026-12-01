@@ -597,3 +597,52 @@ per minute of speech (0.08 to 0.06 without the channel). On the clean CREMA-D he
 the ordinal correlation stays 0.370, the AUC moves 0.727 to 0.729 and the event false alarms in
 neutral turns 1.03 to 0.71 per minute.
 
+### Strong turns: why they read low (measured, nothing shipped)
+
+On eval2 (phone channel) the strong turns read 59.3 on average where the mapping expects 60 to
+80 (CREMA-D 57.0, Emo-DB 64.6, BERSt 70.4, Thorsten 77.5), and on the staged calls 55.9. A round
+of measurements looked for the cause; no change passed the [acceptance
+rule](evaluation.md#acceptance-rule) and the engine is unchanged. What was learned (FIT dumps
+through the phone channel, replayed in a mirror of the rules that matches the engine within
+0.07):
+
+- **Missing pitch, not the memberships.** On the CREMA-D FIT strong turns the pitch deviation
+  has a median of +10.6 st and the tilt deviation +3.6 dB (Emo-DB +7.6 st, +4.6 dB): the HIGH
+  terms are saturated wherever pitch is read, and those steps score 83 before the tracker. But
+  39 % of the strong steps have no pitch reading (fewer than 20 voiced frames in the last
+  second); they score about 52 (the never-calm guard or an event alone). A further 15 % mix a
+  medium conclusion (the guard, or D9 below the shouting range) into a high one, 57 to 73.
+- **Not the defuzzification range.** High alone gives 84.6 (82.5 at degree 0.5); high 1 with
+  medium 0.2 gives 77.2, with medium 0.4 72.9, high and medium both 1 gives 69.0.
+- **Not the tracker lag.** The lag-aware strong mean is only 1.2 points above the plain one on
+  eval2. A faster tracker (measurement noise 80 instead of 120) helps the clean calibration
+  sets, whose emotion changes every 2 to 3 s, but adds false peaks (eval2 342 to 353, staged
+  10 to 12) and one more strong staged turn read as calm. Growing the variance four times faster
+  while the speaker is not heard, so a new turn is picked up sooner, lowered the eval2
+  separation by 2.5 % and raised the staged call-score error by 20 %. The trackers are per
+  speaker already, so a turn never starts from the other speaker's state.
+- **A pitch reading from 10 % voiced frames** (instead of 20 %) or from the last 2 s when the
+  last second has too few: eval2 separation +6 to +14 %, CREMA-D strong 57.0 to 58.3 to 59.1,
+  but false peaks 342 to 352 to 387 on eval2. Requiring 10 voiced frames in the current second
+  as well keeps the false peaks level, but an acted sad turn of the staged calls drops just
+  under 30 (31.8 to 29.8): once its unraised pitch is read, the "pitch near usual" rules call it
+  calm. Taking the 2 s reading only when it is raised lifts the calm turns (false peaks 364).
+- **The guard raising medium only by the part not already high** (medium floor `c (1 - high)`,
+  so restricted-speech evidence never pulls a high reading down): eval2 separation +4 %, false
+  peaks 341, staged separation +3.6 %, but one staged calm (joy) turn's peak moves from 59.9
+  to 60.4. With the 2 s pitch reading it gives the largest gain (eval2 separation 13.4 to 15.4,
+  CREMA-D strong 59.0) but the same sad turn under 30 and, on the clean CREMA-D held-out actors,
+  ordinal 0.370 to 0.323 and AUC 0.729 to 0.697.
+- **Gating the scream score below 0.5 out of the stress rules** on top of these: eval2 false
+  peaks 342 to 311, turn error 21.3 to 21.3, separation 17.1, but acted sad turns lose their only
+  not-calm cue (strong turns read as calm 1 to 2 on eval2, 4 to 6 staged).
+- **Refitting the memberships and weights on the phone-channel FIT dumps** (the round-9
+  search) lowers calm and strong together (FIT strong 61.9 to 53.3, strong turns read as calm 1
+  to 8): its objective rewards fewer neutral turns at 50 or more, not a higher strong level.
+
+Raising every strong turn also raises the turns the mapping puts at 45 and 60 (low and
+unspecified intensity), whose error then grows: the cues separate the intensities of acted
+speech only weakly (with the guard and the 2 s reading, high-intensity turns 63.1, unspecified
+60.6, low 56.8). A cue that tells a missing pitch reading from calm speech, or one that
+separates sadness from calm after the phone channel, is needed before the strong level can rise
+without new errors.
