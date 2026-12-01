@@ -911,3 +911,73 @@ fold so far has hurt.
 - H. Duifhuis, L. F. Willems and R. J. Sluyter, Measurement of pitch in speech: an
   implementation of Goldstein's theory of pitch perception, J. Acoust. Soc. Am. 71 (6),
   1568-1580 (1982).
+
+### A sieve-confirmed speaker reference and a pitch reliability weight (round 22, measured, nothing shipped)
+
+Round 21 ended on a speaker-level idea for the low male BERSt voice whose phone-channel
+readings lock onto one harmonic: give the speaker check a reference that the harmonic readings
+do not move. Two ways were measured, on the same phone channel and baselines as round 21.
+
+**A low reference from confirmed frames.** Next to the speaker's median, the tracker kept a
+second ring of 256 voiced frames fed only with frames whose spectrum confirms the reading: at
+least two pairs of consecutive harmonics `n f`, `(n + 1) f` inside 300 to 3400 Hz that are both
+peaks (amplitude twice the larger one half-way to the neighbours, on the 40 ms CPPS spectrum),
+so the harmonic spacing itself says the f0 is not a multiple. Its 25th percentile became the
+reference when it lay 8 (or 12) semitones or more under the median (a speaker whose readings
+are split between two modes); in that mode the check folded frames 10 semitones over the
+reference, to the sub-multiple of 2 to 5 nearest it, without the follow after ten frames. On
+the probe (phone and clean tracker side by side) the confirmation separates the voices as
+hoped at the speaker level: the target's confirmed frames have a 25th percentile of 111 to
+130 Hz against a raw median of 307 Hz, while for every other speaker the confirmed and raw
+quantiles agree within 2 to 4 semitones over a whole call. But the fold does not reach the target: his share of readings over 200 Hz
+moves from 0.625 to 0.611 (gap 8) or 0.624 (gap 12), because his high runs are not integer
+multiples of the reference frame by frame (the reference sits above his true f0 and the
+readings wander between the third and the sixth harmonic). Where the gap is met on other
+speakers for a while (a 2.5 s ring straddling calm and raised speech) it folds real readings:
+with the gap of 8 semitones, on each staged call 0 to 5 of the moved frames went toward the
+clean reading against 12 to 268 away (95 on the MELD anger call dia160), and with 12
+semitones six staged calls still lost 5 to 82 real readings. A 10th percentile folded more of
+every speaker.
+
+**A pitch reliability weight.** Instead of moving readings, the engine kept per speaker a
+running share (time constant 500 voiced frame pairs, starting at 0) of consecutive voiced
+frames whose f0 jumps by 7 semitones or more. On the probe the target has the highest share
+(0.108; CREMA-D speakers 0.02 to 0.10, every staged call 0.04 or less, so the staged shouted
+and angry turns are out of reach by construction), and the pitch input of the rules was
+scaled by `1 - ramp(share, a, b)`, or dropped below a weight of 0.5.
+
+Eval2 against the round 19 report, eval2b against the same engine on eval2b; separation / turn
+error / false peaks / call-score error / bands / strong read calm (phone channel):
+
+| Change | eval2 | eval2b | staged |
+|---|---|---|---|
+| none | 14.52 / 20.95 / 305 / 8.81 / 62 / 1 | 18.01 / 18.95 / 206 / 9.51 / 60 / 1 | 24.42 / 21.39 / 10 / 13.92 / 10 / 4 |
+| confirmed reference, gap 8 st | 14.45 / 20.88 / 302 / 8.70 / 62 / 0 | 17.76 / 18.90 / 207 / 9.30 / 61 / 0 | 24.62 / 21.28 / 10 / 13.76 / 11 / 4 |
+| confirmed reference, gap 12 st | 14.70 / 20.87 / 302 / 8.78 / 63 / 0 | 18.07 / 18.91 / 207 / 9.40 / 61 / 1 | 24.50 / 21.36 / 10 / 13.72 / 11 / 4 |
+| reliability weight, ramp 0.05 to 0.10 (pitch and range scaled) | 12.87 / 20.89 / 281 / 10.81 / 58 / 9 | 16.17 / 19.09 / 185 / 12.13 / 57 / 9 | 23.80 / 21.61 / 10 / 14.64 / 10 / 5 |
+| the same, pitch only | 12.87 / 20.90 / 282 / 10.78 / 58 / 9 | 16.18 / 19.09 / 186 / 12.09 / 57 / 9 | 23.79 / 21.62 / 10 / 14.64 / 10 / 5 |
+| the same, pitch dropped under weight 0.5 | 13.10 / 21.83 / 332 / 8.33 / 63 / 0 | 16.78 / 19.69 / 231 / 8.73 / 62 / 0 | 24.52 / 21.36 / 11 / 13.76 / 10 / 4 |
+| pitch only, share starting at 0, ramp 0.05 to 0.10 | 13.94 / 20.73 / 297 / 8.82 / 61 / 1 | 17.49 / 18.69 / 195 / 9.56 / 60 / 1 | 24.42 / 21.38 / 10 / 13.91 / 10 / 4 |
+| pitch only, share starting at 0, ramp 0.08 to 0.14 | 14.54 / 20.91 / 304 / 8.75 / 62 / 1 | 18.03 / 18.90 / 205 / 9.45 / 60 / 1 | 24.42 / 21.39 / 10 / 13.92 / 10 / 4 |
+
+- **Confirmed reference.** It passes eval2 and the staged calls (staged call-score error 13.92
+  to 13.76) but fails eval2b by one false peak, and the BERSt false peaks it was made for stay
+  at 62 of 222: the gain is CREMA-D and Thorsten noise, not the target voice.
+- **Reliability weight.** The first three lines started the running share at the first pair
+  (a single jump read as a share of 1), which reached the staged speakers: strong turns read
+  as calm 1 to 9 on eval2. Started at 0, the weight trades separation against false peaks
+  monotonically: with the ramp at 0.05 to 0.10 the eval2b false peaks fall 206 to 195 (BERSt
+  62 to 59) and the turn error falls, but the separation falls 3 % on both sets (strong turns
+  of the same speakers lose their pitch rise too); at 0.08 to 0.14 the rule passes on all
+  three sets with one false peak fewer each, noise level. Dropping the pitch input instead of
+  shrinking it adds false peaks (a step without pitch reads near 52, as in round 17).
+- **Speed.** Median CPU for 600 s of audio 2.03 s (base), 1.99 s (weight), 2.04 s (confirmed
+  reference), peak memory 59.4 to 59.8 MB: within tolerance, but nothing to ship.
+
+Neither change helps the voice it was built for: his false peaks stay at 59 to 62 whatever the
+reference or the weight. The ambiguity is in the recordings (one strong harmonic per frame,
+distant microphone), and the cues that would carry his turns without pitch (loudness and
+timing) already read his calm turns as raised, since the corpus' speak level is raised speech
+for him. One speaker of one corpus should not drive more pitch logic; the remaining eval2b
+false peaks of CREMA-D (raised pitch over the whole turn, high rule output) are the larger
+group for the next round.

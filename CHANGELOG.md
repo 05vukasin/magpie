@@ -31,6 +31,9 @@ All notable changes to magpie are listed here. The format follows
   set. Same engine, phone channel: false peaks 305 of 896 (eval2) and 206 of 872 (eval2b).
 - **Round 20, measured** (docs/calibration.md): the scream plateau as a stress cue (gated or
   capped) and the pitch speaker check for low voices under the phone band; nothing shipped.
+- **Rounds 21 and 22, measured** (docs/calibration.md): a missing-fundamental harmonic sieve,
+  a speaker-check reference from spectrum-confirmed frames and a per-speaker pitch reliability
+  weight for a low voice locked on one harmonic under the phone band; nothing shipped.
 
 - **Pitch-free and sadness cues, measured** (docs/calibration.md, research note
   research/pitch-free-and-sadness-cues.md): spectral flux, a pitch-free effort term for steps
