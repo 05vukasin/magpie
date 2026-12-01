@@ -13,6 +13,9 @@
 //!   or sad and their variants, acted strong or at peak; anger, fear and sadness also at
 //!   normal intensity): mean and range of the turn stress, the separation (strong minus calm)
 //!   and how many strong turns were read as calm (below 30);
+//! - **turn stress error**: the mean absolute error of the turn stress (plain and lag-aware)
+//!   against each turn's `expected_stress`, and the **false peaks**: calm turns whose highest
+//!   stress reading (same window as the plain turn stress) is above 60;
 //! - **call score** against the expected score, which is the same
 //!   [`magpie::score::call_score`] run over the labels' expected stress as a 10 Hz track;
 //!   absolute error and whether the band matches;
@@ -57,6 +60,9 @@ pub const DEFAULT_SETTLE_S: f64 = 1.0;
 
 /// A strong turn whose mean stress is below this was read as calm.
 pub const READ_CALM_BELOW: f64 = 30.0;
+
+/// A calm turn whose highest stress reading is above this holds a false peak.
+pub const FALSE_PEAK_ABOVE: f64 = 60.0;
 
 /// An event score above this counts as a detection, as in the engine: shouting and
 /// screaming are held at exactly 0.5 while their hold time runs, which is not yet an event.
@@ -206,6 +212,16 @@ pub fn turn_mean_stress(points: &[StressPoint], start: f64, end: f64, speaker: u
     mean(&vals)
 }
 
+/// Highest stress of `speaker` over the frames that end inside `(start, end + TURN_TAIL_S]`
+/// (the window of [`turn_mean_stress`]); `None` when there is no such frame with a stress.
+pub fn turn_max_stress(points: &[StressPoint], start: f64, end: f64, speaker: u32) -> Option<f64> {
+    points
+        .iter()
+        .filter(|p| p.speaker == speaker && p.t > start && p.t <= end + TURN_TAIL_S)
+        .filter_map(|p| p.stress.map(f64::from))
+        .reduce(f64::max)
+}
+
 /// Lag-aware turn stress: mean stress of `speaker` over the frames that end inside
 /// `(start + settle, end + TURN_TAIL_S]`. When that window holds no reading (a turn shorter
 /// than about `settle`), the plain [`turn_mean_stress`] is used, so both metrics count the
@@ -285,6 +301,49 @@ pub struct TurnResult {
     pub stress: Option<f64>,
     /// Lag-aware mean stress (from the settle time after the start), when the engine gave any.
     pub stress_settled: Option<f64>,
+    /// Highest stress reading in the window of the plain turn stress, when the engine gave any.
+    pub stress_max: Option<f64>,
+}
+
+/// Turn-level errors of a set of turns: how far each turn's stress is from its expected stress,
+/// and how many calm turns hold a false peak.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnErrors {
+    /// Turns with both an expected and a measured stress.
+    pub n: usize,
+    /// Mean absolute error of the plain turn stress against the expected stress.
+    pub mae: Option<f64>,
+    /// The same on the lag-aware turn stress.
+    pub mae_lag: Option<f64>,
+    /// Calm turns with a stress reading.
+    pub calm_turns: usize,
+    /// Calm turns whose highest stress reading is above [`FALSE_PEAK_ABOVE`].
+    pub false_peaks: usize,
+}
+
+/// The turn-level errors of a set of turns.
+pub fn turn_errors(turns: &[TurnResult]) -> TurnErrors {
+    let mut plain = Vec::new();
+    let mut lag = Vec::new();
+    for t in turns {
+        if let (Some(e), Some(m)) = (t.expected_stress, t.stress) {
+            let e = f64::from(e);
+            plain.push((m - e).abs());
+            lag.push((t.stress_settled.unwrap_or(m) - e).abs());
+        }
+    }
+    let calm: Vec<f64> = turns
+        .iter()
+        .filter(|t| t.class == TurnClass::Calm)
+        .filter_map(|t| t.stress_max)
+        .collect();
+    TurnErrors {
+        n: plain.len(),
+        mae: mean(&plain),
+        mae_lag: mean(&lag),
+        calm_turns: calm.len(),
+        false_peaks: calm.iter().filter(|&&v| v > FALSE_PEAK_ABOVE).count(),
+    }
 }
 
 /// Stress separation between calm and strong turns.
@@ -570,6 +629,8 @@ pub struct CallReport {
     pub affect: Affect,
     /// Calm/strong statistics on the lag-aware turn stress.
     pub affect_settled: Affect,
+    /// Turn stress error and false peaks.
+    pub turn_errors: TurnErrors,
     /// Settle time of the lag-aware turn stress, seconds.
     pub settle_s: f64,
     /// The engine's call score.
@@ -649,6 +710,7 @@ pub fn evaluate_call(
             expected_stress: t.expected_stress,
             stress: turn_mean_stress(&points, t.start, t.end, id),
             stress_settled: turn_settled_stress(&points, t.start, t.end, id, settle_s),
+            stress_max: turn_max_stress(&points, t.start, t.end, id),
         })
         .collect();
     let expected = expected_call_score(label);
@@ -664,6 +726,7 @@ pub fn evaluate_call(
         audio: audio_path.to_path_buf(),
         affect: affect(&turns),
         affect_settled: affect_settled(&turns),
+        turn_errors: turn_errors(&turns),
         settle_s,
         turns,
         band_hit: expected.as_ref().map(|e| e.band == measured.band),
@@ -693,6 +756,8 @@ pub struct Totals {
     pub affect: Affect,
     /// The same on the lag-aware turn stress.
     pub affect_settled: Affect,
+    /// Turn stress error and false peaks over all turns of all calls.
+    pub turn_errors: TurnErrors,
     /// Settle time of the lag-aware turn stress, seconds (that of the first call).
     pub settle_s: f64,
     /// Mean absolute error of the call score, over calls with both scores.
@@ -729,6 +794,7 @@ pub fn totals(reports: &[CallReport], skipped: usize) -> Totals {
         turns: all_turns.len(),
         affect: affect(&all_turns),
         affect_settled: affect_settled(&all_turns),
+        turn_errors: turn_errors(&all_turns),
         settle_s: reports.first().map_or(DEFAULT_SETTLE_S, |r| r.settle_s),
         mean_abs_error: mean(&errors),
         band_hits: reports.iter().filter(|r| r.band_hit == Some(true)).count(),
@@ -998,12 +1064,27 @@ pub fn total_rows(t: &Totals) -> String {
         s.strong.n,
         t.settle_s
     );
+    let _ = write!(out, "\n{}", turn_line(&t.turn_errors));
     let _ = write!(
         out,
         "\n{} calls evaluated, {} skipped; engine wall time {:.2} s",
         t.calls, t.skipped, t.cost.wall_s
     );
     out
+}
+
+/// The `TOTAL turns` line: turn stress error (plain and lag-aware) and false peaks.
+pub fn turn_line(e: &TurnErrors) -> String {
+    format!(
+        "{:<24} turn MAE {} (lag {}) over {} turns; false peaks {}/{} calm turns (max > {:.0})",
+        "TOTAL turns",
+        opt(e.mae),
+        opt(e.mae_lag),
+        e.n,
+        e.false_peaks,
+        e.calm_turns,
+        FALSE_PEAK_ABOVE
+    )
 }
 
 /// A label that could not be evaluated.
@@ -1173,7 +1254,7 @@ pub fn source_rows(groups: &BTreeMap<String, Totals>) -> String {
         let _ = write!(
             out,
             "{short:<48} calls {:>3} turns {:>5} sep {:>5} lag {:>5} s<30 {}/{} lag {}/{} \
-             err {:>5} hits {}/{}",
+             err {:>5} hits {}/{} tMAE {:>5} lag {:>5} fp {}/{}",
             t.calls,
             t.turns,
             opt(t.affect.separation),
@@ -1184,7 +1265,11 @@ pub fn source_rows(groups: &BTreeMap<String, Totals>) -> String {
             t.affect_settled.strong.n,
             opt(t.mean_abs_error),
             t.band_hits,
-            t.band_total
+            t.band_total,
+            opt(t.turn_errors.mae),
+            opt(t.turn_errors.mae_lag),
+            t.turn_errors.false_peaks,
+            t.turn_errors.calm_turns
         );
         let f = &t.flags;
         if f.restricted_turns > 0 {
@@ -1234,6 +1319,60 @@ pub struct AcceptMetrics {
     pub strong_turns: usize,
     /// Restricted and low-arousal counts.
     pub flags: Flags,
+    /// Mean absolute error of the plain turn stress (`None` in reports made before it existed).
+    #[serde(default)]
+    pub turn_mae: Option<f64>,
+    /// The same on the lag-aware turn stress.
+    #[serde(default)]
+    pub turn_mae_lag: Option<f64>,
+    /// Calm turns holding a false peak.
+    #[serde(default)]
+    pub false_peaks: Option<usize>,
+    /// Calm turns with a reading.
+    #[serde(default)]
+    pub calm_turns: usize,
+    /// Per call: score, error and false peaks (for the call-score exception of [`compare`]).
+    #[serde(default)]
+    pub per_call: Vec<CallBrief>,
+}
+
+/// What the acceptance rule keeps of one call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallBrief {
+    /// Name of the call.
+    pub name: String,
+    /// The engine's call score.
+    pub score: Option<f64>,
+    /// Absolute error of the call score.
+    pub abs_error: Option<f64>,
+    /// Calm turns of the call holding a false peak.
+    pub false_peaks: usize,
+    /// Highest stress reading inside the call's calm turns.
+    #[serde(default)]
+    pub calm_peak: Option<f64>,
+}
+
+impl AcceptMetrics {
+    /// The same metrics with the per-call summary of `calls` (the reports the totals came from).
+    #[must_use]
+    pub fn with_calls(mut self, calls: &[CallReport]) -> Self {
+        self.per_call = calls
+            .iter()
+            .map(|r| CallBrief {
+                name: r.name.clone(),
+                score: r.measured.score,
+                abs_error: r.abs_error,
+                false_peaks: r.turn_errors.false_peaks,
+                calm_peak: r
+                    .turns
+                    .iter()
+                    .filter(|t| t.class == TurnClass::Calm)
+                    .filter_map(|t| t.stress_max)
+                    .reduce(f64::max),
+            })
+            .collect();
+        self
+    }
 }
 
 /// The acceptance metrics of a set's totals.
@@ -1252,6 +1391,11 @@ pub fn accept_metrics(set: &str, channel: &str, t: &Totals) -> AcceptMetrics {
         strong_read_calm_lag: t.affect_settled.strong_read_calm,
         strong_turns: t.affect.strong.n,
         flags: t.flags,
+        turn_mae: t.turn_errors.mae,
+        turn_mae_lag: t.turn_errors.mae_lag,
+        false_peaks: Some(t.turn_errors.false_peaks),
+        calm_turns: t.turn_errors.calm_turns,
+        per_call: Vec::new(),
     }
 }
 
@@ -1260,7 +1404,8 @@ pub fn accept_line(m: &AcceptMetrics) -> String {
     let f = &m.flags;
     format!(
         "ACCEPT {:<6} sep {} (lag {})  MAE {}  bands {}/{}  strong<30 {}/{} (lag {})  \
-         restricted {}/{} (read calm {})  low-arousal {}/{}  calm flagged {}+{}/{}",
+         restricted {}/{} (read calm {})  low-arousal {}/{}  calm flagged {}+{}/{}  \
+         turnMAE {} (lag {})  false peaks {}/{}",
         m.set,
         opt(m.sep),
         opt(m.sep_lag),
@@ -1277,7 +1422,12 @@ pub fn accept_line(m: &AcceptMetrics) -> String {
         f.low_arousal_turns,
         f.calm_restricted,
         f.calm_low_arousal,
-        f.calm_turns
+        f.calm_turns,
+        opt(m.turn_mae),
+        opt(m.turn_mae_lag),
+        m.false_peaks
+            .map_or_else(|| "-".to_owned(), |k| k.to_string()),
+        m.calm_turns
     )
 }
 
@@ -1290,6 +1440,12 @@ pub struct Verdict {
     pub reasons: Vec<String>,
     /// Every compared metric, before and after.
     pub changes: Vec<String>,
+    /// Sets accepted under the call-score exception (call-score error worse by more than 2 %
+    /// while the turn stress error improved and false peaks fell), with the reason.
+    pub exceptions: Vec<String>,
+    /// Calls whose score fell while their error rose and their false peaks fell (`set: name
+    /// score before -> after, error before -> after, false peaks before -> after`).
+    pub exception_calls: Vec<String>,
 }
 
 fn change_pct(before: f64, after: f64) -> Option<f64> {
@@ -1305,10 +1461,14 @@ fn change_text(set: &str, what: &str, before: Option<f64>, after: Option<f64>) -
 }
 
 /// The acceptance rule: a change is accepted when, on every set (the staged calls and eval2),
-/// the separation does not fall and the call-score error does not rise by more than
-/// [`ACCEPT_TOLERANCE`] of the earlier value, and strong turns read as calm do not go up.
-/// Sets must be the same (same channel, calls and turns) to be compared; a set in one run and
-/// not the other is a reason to refuse.
+/// the separation does not fall and the call-score error and the turn stress error do not rise
+/// by more than [`ACCEPT_TOLERANCE`] of the earlier value, strong turns read as calm do not go
+/// up and calm turns with a false peak do not go up. One exception: on a set where the call-score
+/// error rises by more than the tolerance while the turn stress error falls and false peaks
+/// fall, the set passes "with call-MAE exception", and the calls whose score fell while their
+/// error rose and their false peaks fell are listed (a false peak inside a calm turn that
+/// disappeared). Sets must be the same (same channel, calls and turns) to be compared; a set in
+/// one run and not the other, or a baseline without the turn metrics, is a reason to refuse.
 pub fn compare(before: &[AcceptMetrics], after: &[AcceptMetrics]) -> Verdict {
     let mut v = Verdict::default();
     for a in after {
@@ -1316,51 +1476,7 @@ pub fn compare(before: &[AcceptMetrics], after: &[AcceptMetrics]) -> Verdict {
             v.reasons.push(format!("{}: not in the baseline", a.set));
             continue;
         };
-        let set = a.set.as_str();
-        if b.channel != a.channel {
-            v.reasons.push(format!(
-                "{set}: channel differs ({} against {})",
-                b.channel, a.channel
-            ));
-        }
-        if b.calls != a.calls || b.turns != a.turns {
-            v.reasons.push(format!(
-                "{set}: not the same set ({} calls / {} turns against {} / {})",
-                b.calls, b.turns, a.calls, a.turns
-            ));
-        }
-        v.changes.push(change_text(set, "sep", b.sep, a.sep));
-        v.changes
-            .push(change_text(set, "sep lag-aware", b.sep_lag, a.sep_lag));
-        v.changes.push(change_text(set, "MAE", b.mae, a.mae));
-        v.changes.push(format!(
-            "{set} strong read calm {} -> {}",
-            b.strong_read_calm, a.strong_read_calm
-        ));
-        match (b.sep, a.sep) {
-            (Some(x), Some(y)) if y < x - ACCEPT_TOLERANCE * x.abs() => v.reasons.push(format!(
-                "{set}: separation fell by more than 2 % ({x:.2} -> {y:.2})"
-            )),
-            (Some(_), None) => v
-                .reasons
-                .push(format!("{set}: separation no longer measured")),
-            _ => {}
-        }
-        match (b.mae, a.mae) {
-            (Some(x), Some(y)) if y > x + ACCEPT_TOLERANCE * x.abs() => v.reasons.push(format!(
-                "{set}: call-score error rose by more than 2 % ({x:.2} -> {y:.2})"
-            )),
-            (Some(_), None) => v
-                .reasons
-                .push(format!("{set}: call-score error no longer measured")),
-            _ => {}
-        }
-        if a.strong_read_calm > b.strong_read_calm {
-            v.reasons.push(format!(
-                "{set}: more strong turns read as calm ({} -> {})",
-                b.strong_read_calm, a.strong_read_calm
-            ));
-        }
+        compare_set(b, a, &mut v);
     }
     for b in before {
         if !after.iter().any(|a| a.set == b.set) {
@@ -1372,16 +1488,173 @@ pub fn compare(before: &[AcceptMetrics], after: &[AcceptMetrics]) -> Verdict {
     v
 }
 
+#[allow(
+    clippy::many_single_char_names,
+    reason = "b / a (before / after), v, x / y as in compare"
+)]
+fn compare_set(b: &AcceptMetrics, a: &AcceptMetrics, v: &mut Verdict) {
+    let set = a.set.as_str();
+    if b.channel != a.channel {
+        v.reasons.push(format!(
+            "{set}: channel differs ({} against {})",
+            b.channel, a.channel
+        ));
+    }
+    if b.calls != a.calls || b.turns != a.turns {
+        v.reasons.push(format!(
+            "{set}: not the same set ({} calls / {} turns against {} / {})",
+            b.calls, b.turns, a.calls, a.turns
+        ));
+    }
+    v.changes.push(change_text(set, "sep", b.sep, a.sep));
+    v.changes
+        .push(change_text(set, "sep lag-aware", b.sep_lag, a.sep_lag));
+    v.changes.push(change_text(set, "MAE", b.mae, a.mae));
+    v.changes
+        .push(change_text(set, "turn MAE", b.turn_mae, a.turn_mae));
+    v.changes.push(change_text(
+        set,
+        "turn MAE lag-aware",
+        b.turn_mae_lag,
+        a.turn_mae_lag,
+    ));
+    let count = |k: Option<usize>| k.map_or_else(|| "-".to_owned(), |k| k.to_string());
+    v.changes.push(format!(
+        "{set} false peaks {} -> {}",
+        count(b.false_peaks),
+        count(a.false_peaks)
+    ));
+    v.changes.push(format!(
+        "{set} strong read calm {} -> {}",
+        b.strong_read_calm, a.strong_read_calm
+    ));
+    match (b.sep, a.sep) {
+        (Some(x), Some(y)) if y < x - ACCEPT_TOLERANCE * x.abs() => v.reasons.push(format!(
+            "{set}: separation fell by more than 2 % ({x:.2} -> {y:.2})"
+        )),
+        (Some(_), None) => v
+            .reasons
+            .push(format!("{set}: separation no longer measured")),
+        _ => {}
+    }
+    match (b.turn_mae, a.turn_mae) {
+        (Some(x), Some(y)) if y > x + ACCEPT_TOLERANCE * x.abs() => v.reasons.push(format!(
+            "{set}: turn stress error rose by more than 2 % ({x:.2} -> {y:.2})"
+        )),
+        (None, _) => v.reasons.push(format!(
+            "{set}: the baseline has no turn stress error (re-record it)"
+        )),
+        (Some(_), None) => v
+            .reasons
+            .push(format!("{set}: turn stress error no longer measured")),
+        _ => {}
+    }
+    match (b.false_peaks, a.false_peaks) {
+        (Some(x), Some(y)) if y > x => v.reasons.push(format!(
+            "{set}: more calm turns with a false peak ({x} -> {y})"
+        )),
+        (None, _) => v.reasons.push(format!(
+            "{set}: the baseline has no false-peak count (re-record it)"
+        )),
+        _ => {}
+    }
+    let turns_better = matches!((b.turn_mae, a.turn_mae), (Some(x), Some(y)) if y < x);
+    let peaks_fewer = matches!((b.false_peaks, a.false_peaks), (Some(x), Some(y)) if y < x);
+    match (b.mae, a.mae) {
+        (Some(x), Some(y)) if y > x + ACCEPT_TOLERANCE * x.abs() => {
+            if turns_better && peaks_fewer {
+                v.exceptions.push(format!(
+                    "{set}: call-score error {x:.2} -> {y:.2}, turn stress error and false peaks \
+                     fell"
+                ));
+                v.exception_calls.extend(exception_calls(b, a));
+            } else {
+                v.reasons.push(format!(
+                    "{set}: call-score error rose by more than 2 % ({x:.2} -> {y:.2})"
+                ));
+            }
+        }
+        (Some(_), None) => v
+            .reasons
+            .push(format!("{set}: call-score error no longer measured")),
+        _ => {}
+    }
+    if a.strong_read_calm > b.strong_read_calm {
+        v.reasons.push(format!(
+            "{set}: more strong turns read as calm ({} -> {})",
+            b.strong_read_calm, a.strong_read_calm
+        ));
+    }
+}
+
+/// The calls of a set whose score fell while their error rose and a false peak inside one of
+/// their calm turns disappeared or shrank: fewer false peaks, or a highest calm-turn stress that
+/// was above [`FALSE_PEAK_ABOVE`] and fell by at least a point.
+fn exception_calls(b: &AcceptMetrics, a: &AcceptMetrics) -> Vec<String> {
+    let mut out = Vec::new();
+    for ca in &a.per_call {
+        let Some(cb) = b.per_call.iter().find(|c| c.name == ca.name) else {
+            continue;
+        };
+        let (Some(sb), Some(sa), Some(eb), Some(ea)) =
+            (cb.score, ca.score, cb.abs_error, ca.abs_error)
+        else {
+            continue;
+        };
+        let shrank = match (cb.calm_peak, ca.calm_peak) {
+            (Some(pb), Some(pa)) => pb > FALSE_PEAK_ABOVE && pa <= pb - 1.0,
+            (Some(pb), None) => pb > FALSE_PEAK_ABOVE,
+            _ => false,
+        };
+        if sa < sb && ea > eb && (ca.false_peaks < cb.false_peaks || shrank) {
+            out.push(format!(
+                "{}: {} score {sb:.1} -> {sa:.1}, error {eb:.1} -> {ea:.1}, false peaks {} -> {}, \
+                 calm-turn peak {} -> {}",
+                a.set,
+                ca.name,
+                cb.false_peaks,
+                ca.false_peaks,
+                opt(cb.calm_peak),
+                opt(ca.calm_peak)
+            ));
+        }
+    }
+    out
+}
+
 /// The `VERDICT` lines of a comparison.
 pub fn verdict_lines(v: &Verdict) -> String {
     let mut out = String::new();
     for c in &v.changes {
         let _ = writeln!(out, "  {c}");
     }
-    if v.accepted {
+    if !v.accepted {
+        let _ = write!(out, "VERDICT rejected: {}", v.reasons.join("; "));
+    } else if v.exceptions.is_empty() {
         out.push_str("VERDICT accepted (both evals agree)");
     } else {
-        let _ = write!(out, "VERDICT rejected: {}", v.reasons.join("; "));
+        let _ = write!(
+            out,
+            "VERDICT accepted with call-MAE exception (false peaks removed): {}",
+            v.exceptions.join("; ")
+        );
+        let sets: Vec<&str> = v
+            .exceptions
+            .iter()
+            .filter_map(|e| e.split(':').next())
+            .collect();
+        for set in sets {
+            let prefix = format!("{set}: ");
+            if !v.exception_calls.iter().any(|c| c.starts_with(&prefix)) {
+                let _ = write!(
+                    out,
+                    "\n  call-MAE exception: {set}: no call whose score fell with a false peak removed"
+                );
+            }
+        }
+        for c in &v.exception_calls {
+            let _ = write!(out, "\n  call-MAE exception: {c}");
+        }
     }
     out
 }

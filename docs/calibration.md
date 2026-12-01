@@ -549,3 +549,51 @@ the engine is unchanged. What was learned:
 
 `calib dump` takes `--phone` (as `eval` does) so the rule inputs of the FIT speakers can be
 read through the simulated telephone channel.
+
+### Harmonic errors of the pitch tracker (shipped)
+
+On neutral phone-channel speech the f0 the tracker reports, measured against the speaker's own
+median, has a second mode 15 to 19 semitones up: two or three times the true f0 when the
+fundamental is missing, in runs of one to four frames (10 to 40 ms). With the earlier octave
+checks 7.3 % of the voiced frames of neutral turns sat more than 16 semitones over the median
+(acted calls of 8 held-out CREMA-D speakers and one Thorsten speaker; 15 to 21 % for the low
+male voice). Two additions to the tracker ([`pitch` module docs](../crates/magpie/src/pitch.rs)):
+
+- a **third check** (`3 tau` and `tau / 3`, also in the short continuity term), which corrects a
+  synthetic phone-band voice whose third harmonic dominates but moves few real frames: on real
+  speech the true period of these frames is rarely better supported than the wrong one;
+- a **speaker check**: a frame 16 semitones or more over the median of the speaker's last
+  2.5 s of voicing (once 1.5 s is in) is folded to half or a third of its f0 when that lag's
+  normalised difference is at most 0.3 above the frame's; from the tenth such frame in a row the
+  readings are followed, so a real rise is delayed by about 100 ms, not hidden.
+
+The thresholds were chosen on the two primary evaluations ([acceptance
+rule](evaluation.md#acceptance-rule)). A lower threshold (10 or 12 semitones) or a narrower
+margin was rejected: 10 and 12 semitones fold real raised voices of acted anger and sadness
+in the staged calls (more strong turns read as calm), a speaker check started after 0.5 s of
+voicing set a speaker's baseline on folded values (a calm turn then read 83), and margins of
+0.1 or less changed almost nothing.
+
+| Phone channel | Before | After |
+|---|---:|---:|
+| eval2 calm / strong mean | 47.1 / 59.7 | 46.0 / 59.3 |
+| eval2 separation | 12.6 | 13.4 |
+| eval2 turn stress error (lag-aware) | 21.9 (21.8) | 21.3 (21.1) |
+| eval2 false peaks | 382 / 896 | 342 / 896 |
+| eval2 call-score error | 8.52 | 8.68 |
+| eval2 strong turns read as calm | 1 / 514 | 1 / 514 |
+| staged calm / strong mean | 32.5 / 55.7 | 32.3 / 55.9 |
+| staged separation | 23.2 | 23.6 |
+| staged turn stress error | 21.9 | 21.8 |
+| staged false peaks | 11 / 94 | 10 / 94 |
+| staged call-score error | 14.06 | 14.08 |
+| staged strong turns read as calm | 4 / 69 | 4 / 69 |
+
+Per source on eval2 the calm mean moves 45.6 to 44.2 (CREMA-D), 43.7 to 39.1 (Emo-DB), 51.3 to
+45.8 (Thorsten) and 50.6 to 50.7 (BERSt). On the vocal event check, Thorsten neutral reads 45.9
+instead of 53.7 through the phone channel; held-out shout recall moves 114 to 113 of 327 clips
+through the phone channel (137 of 327 unchanged without it) and scream false alarms 0.08 to 0.10
+per minute of speech (0.08 to 0.06 without the channel). On the clean CREMA-D held-out actors
+the ordinal correlation stays 0.370, the AUC moves 0.727 to 0.729 and the event false alarms in
+neutral turns 1.03 to 0.71 per minute.
+

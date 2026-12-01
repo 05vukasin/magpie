@@ -20,10 +20,29 @@ All notable changes to magpie are listed here. The format follows
   `EventDetector::push_input` and `events::trace` (with `calib-trace`) make the replay
   exact. FSD50K clip credits ship in `docs/ATTRIBUTION-FSD50K.md`.
 
+- **Turn-level metrics in `eval` and `eval2`**: the turn stress error (mean absolute error of
+  the plain and lag-aware turn stress against `expected_stress`) and false peaks (calm turns
+  whose highest stress reading is above 60), per set and per source, in the tables, the JSON
+  report and the `ACCEPT` line. The acceptance rule (`eval::compare`) now also requires the turn
+  stress error not to rise by more than 2 % and false peaks not to go up on either set, with a
+  documented call-score exception when false peaks are removed (the affected calls are listed).
+  Baseline reports from before this change are refused.
+
 - **`calib dump --phone <profile>`**: the calibration trace of the clean acted calls can be
   recorded through the simulated telephone channel (default `none`, as before).
 
 ### Changed
+
+- **Pitch: third-harmonic check and speaker check** (numeric change in f0 on phone-band
+  speech, so in every pitch-driven cue and in stress): `3 tau` / `tau / 3` candidates in the
+  octave checks and in the continuity term, and a speaker check that folds short readings 16
+  semitones or more above the speaker's median f0 down to half or a third when that lag is
+  supported nearly as well (a rise lasting over about 100 ms is followed). `OctaveConfig` gains
+  `third`, `third_down_margin`, `third_up_margin`, `speaker`, `speaker_jump_st`,
+  `speaker_margin` and `speaker_follow_frames`; `OctaveConfig::OCTAVE_ONLY` gives the earlier
+  behaviour; `Pitch::reset_speaker` forgets the speaker median. On the phone-channel evaluation
+  sets the calm turns read lower (eval2 calm mean 47.1 to 46.0, false peaks 382 to 342 of 896
+  calm turns) with separation up and no more strong turns read as calm.
 
 - **Possibly restricted speech must be sustained** (numeric change in `Frame::restricted_speech`
   and `Reading::constrained`, so in the call score's restricted-speech seconds and alert; no

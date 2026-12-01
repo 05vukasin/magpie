@@ -339,9 +339,9 @@ fn run_eval2(args: &Eval2Args<'_>) -> Result<(), String> {
     };
     let mut acceptance = Vec::new();
     if let Some(s) = &staged {
-        acceptance.push(eval::accept_metrics("staged", &channel, &s.total));
+        acceptance.push(eval::accept_metrics("staged", &channel, &s.total).with_calls(&s.calls));
     }
-    acceptance.push(eval::accept_metrics("eval2", &channel, &eval2.total));
+    acceptance.push(eval::accept_metrics("eval2", &channel, &eval2.total).with_calls(&eval2.calls));
     for m in &acceptance {
         println!("{}", eval::accept_line(m));
     }

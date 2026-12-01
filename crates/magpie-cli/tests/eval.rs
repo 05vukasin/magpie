@@ -182,6 +182,7 @@ fn turn(class: TurnClass, stress: Option<f64>) -> TurnResult {
         expected_stress: None,
         stress,
         stress_settled: stress,
+        stress_max: stress,
     }
 }
 
