@@ -22,6 +22,15 @@ All notable changes to magpie are listed here. The format follows
 - `magpie-cli calib peaks` (with `calib`): every step of every labelled turn with the rule
   inputs, the fuzzy outcome and the tracker, from the new `engine::trace` (with `calib-trace`).
 
+### Documentation
+
+- **Pitch-free and sadness cues, measured** (docs/calibration.md, research note
+  research/pitch-free-and-sadness-cues.md): spectral flux, a pitch-free effort term for steps
+  without a pitch reading, the low-band energy share, CPPS over all speech frames, the voiced
+  share within speech and the 10 s articulation rate were implemented and evaluated on both
+  primary evaluations; no rule built on them passed the acceptance rule (every one added false
+  peaks on calm turns or calm-side stress), so the engine and its output are unchanged.
+
 ## [0.1.0-alpha.1] - 2026-12-01
 
 First pre-release. Everything below this line up to the start of the file history ships in it.

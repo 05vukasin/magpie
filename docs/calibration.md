@@ -720,3 +720,77 @@ Measured and not kept:
   speech and voicing within speech under the speaker's own) raises separation to 17.7 but reads
   6 more strong eval2 turns and 3 more staged turns as calm, with or without the veto of the
   shouting-range pitch on a darker spectrum.
+
+### Pitch-free and sadness cues (measured, nothing shipped)
+
+[research/pitch-free-and-sadness-cues.md](../research/pitch-free-and-sadness-cues.md) proposes
+cues for the two gaps above: a pitch-free vocal effort term for the steps without a pitch
+reading, and phone-robust markers of sad speech. They were implemented and measured; none
+passed the [acceptance rule](evaluation.md#acceptance-rule), and the engine is unchanged.
+
+**What was built.** Per 25 ms frame: the spectral flux (the 300 to 3400 Hz magnitude spectrum,
+each power bin floored at the frame's peak minus 50 dB, normalised to sum 1, L1 distance from
+the previous frame's), the low-band share `10 log10(E 300-800 Hz / E 300-3400 Hz)` and the
+slope over 1 to 3.4 kHz of the floored log spectrum. Per step: the quadratic mean of the flux
+over the last second, the median alpha ratio, slope and CPPS over every speech frame of the
+last second (not only voiced ones), the mean low-band share over 2 s, the voiced share of the
+speech and the 10 s articulation rate, each against a step baseline of the speaker's own (cold
+start after 1 s, learning under the usual policy). Speech frames more than 15 dB under the
+speaker's usual voiced level were left out (room tone lifted by the gain control at turn
+starts). The pitch-free effort is the mean of the clipped z of flux, alpha (sign flipped) and
+slope, on steps without a pitch reading. The frame cues cost 1.5 to 2.5 % of the analysis time
+(f32 arithmetic, one square root per bin), with no reader once the rules were rejected, so they
+were removed too.
+
+**What the clean FIT speakers show** (CREMA-D and Emo-DB through the phone channel, step level):
+
+- The steps without a pitch reading are turn starts, not shouted speech the tracker loses: 75 %
+  of the steps in the first 0.5 s of a turn have none (7 to 19 % from 1 to 2 s), and their 1 s
+  window is mostly the gap before the turn. There the effort term separates high-intensity
+  anger and fear from calm only weakly (AUC 0.70 on CREMA-D, 0.71 on Emo-DB; above z 1 on 42 %
+  of those steps and on 13 % of calm ones). Where pitch is read, the alpha ratio over all speech
+  frames separates strong from calm well (AUC 0.80 to 0.87), the flux less on CREMA-D (0.68)
+  than on Emo-DB (0.88).
+- The low-band share does not mark sadness after the phone channel: CREMA-D sad steps match
+  neutral (median deviation 0.0 against -0.04 dB) and Emo-DB sadness is lower, not higher. It
+  falls with arousal instead (anger -1.2 to -2.0 dB).
+- Sadness shows as less voicing within speech and a lower CPPS over all speech frames. At the
+  turn level, a logistic model on these two inputs fitted on CREMA-D separates Emo-DB sad from
+  neutral turns with AUC 0.96.
+
+**Evaluation** (phone channel, eval2 then staged: separation / turn error / false peaks /
+call-score error / band hits / strong turns read as calm):
+
+| Change | eval2 | staged |
+|---|---|---|
+| main | 13.35 / 21.31 / 342 / 8.68 / 61 / 1 | 23.55 / 21.78 / 10 / 14.08 / 10 / 4 |
+| effort rule, high from z 1 to 2, tracker weight 0.5 | 13.51 / 21.57 / 371 / 8.12 / 66 / 1 | 23.31 / 21.98 / 11 / 14.09 / 10 / 4 |
+| the same from z 1.5 to 2.5, weight 0.25 | 13.44 / 21.41 / 353 / 8.60 / 61 / 1 | 23.48 / 21.85 / 11 / 14.10 / 10 / 4 |
+| effort held over two steps in a row | 13.33 / 21.52 / 363 / 8.28 / 65 / 1 | 23.33 / 21.93 / 11 / 14.08 / 10 / 4 |
+| effort high and a flatter spectrum | 13.31 / 21.46 / 356 / 8.45 / 62 / 1 | 23.57 / 21.79 / 10 / 14.08 / 10 / 4 |
+| sad rule: CPPS of all speech and voicing below usual, pitch not raised (medium) | 12.90 / 21.56 / 338 / 8.67 / 61 / 1 | 22.70 / 22.13 / 10 / 16.56 / 9 / 4 |
+| D3 only when the spectrum is not darker than usual | 13.13 / 21.22 / 333 / 8.82 / 57 / 2 | 23.18 / 21.83 / 10 / 14.15 / 10 / 4 |
+| the same with the guard medium floor `c (1 - high)` | 13.68 / 21.31 / 330 / 8.59 / 59 / 2 | 23.97 / 21.53 / 11 / 14.39 / 10 / 4 |
+| sustained guard with the sad rule | 18.00 / 21.33 / 388 / 8.26 / 64 / 24 | 23.95 / 21.93 / 11 / 14.21 / 11 / 6 |
+| sustained guard, held at full strength on sad-like steps, D3 check, guard floor | 16.74 / 21.20 / 366 / 8.55 / 64 / 8 | 24.38 / 21.45 / 11 / 14.36 / 10 / 7 |
+
+- **The effort term** raises calm and strong turns together (CREMA-D calm 44.2 to 45.0, strong
+  57.0 to 58.0) and adds false peaks on calm turns at every setting tried: many calm turns
+  already peak at 58 to 59, and one or two turn-start steps of raised effort push them over 60.
+  It does improve the call scores (bands 61 to 66, call-score error -6.5 %).
+- **The sad rule** barely moves sad turns (eval2 sadness 50.4 to 50.6; they already read near
+  50 through the never-calm guard) while it raises calm ones (call-taker turns 45.5 to 46.1,
+  staged calm 32.3 to 33.0) and moves a staged call over a band edge.
+- **Letting the guard read only sustained restricted speech** (as reported) separates far
+  better (eval2 +25 to +35 %), and holding it at full strength on sad-like steps cuts the
+  strong turns read as calm from 24 to 8, but the guard also dilutes the pitch-error peaks of
+  calm turns at sentence edges, so without it false peaks rise by 24 to 46.
+- **The guard medium floor** `c (1 - high)` was retried with a check that drops D3 (pitch in
+  the shouting range) when the spectrum over all speech is darker than usual, a sign of a
+  harmonic error: false peaks fall on eval2 (342 to 330) but one staged calm turn still crosses
+  60 (59.9 to 60.3), and one shouted-session fear turn whose only high cue was D3 falls to 27.
+
+The sadness markers are real on clean speech, but the never-calm guard already keeps sad turns
+near 50, and a sad rule of its own adds stress to calm speech whose voicing and CPPS dip at
+sentence edges. The next step is the calm-peak side: pitch-error peaks at sentence edges are
+what both the guard change and the effort term run into.
