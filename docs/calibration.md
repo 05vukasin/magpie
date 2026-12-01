@@ -840,3 +840,74 @@ eval2b; separation / turn error / false peaks / call-score error / bands / stron
   on his clips. A pitch estimate that finds a missing fundamental (subharmonic summation over
   the phone band, or a check on the spacing of the harmonics) is the next step for these
   voices.
+
+### A missing-fundamental check for low voices (round 21, measured, nothing shipped)
+
+Round 20 traced 45 of the 62 BERSt false peaks of eval2b to one low male voice (f0 80 to
+110 Hz) whose phone-channel readings sit at 250 to 600 Hz. This round tried to find the missing
+fundamental from the spectrum, as a candidate check inside the pitch path: after the octave
+checks, the YIN f0 `f` is compared with its integer sub-multiples `f / k` (k = 2 to 5, not
+below 60 Hz) by the support of their harmonics, a harmonic sieve in the sense of Duifhuis,
+Willems and Sluyter (1982) and of subharmonic summation (Hermes 1988). The power spectrum is the
+40 ms Hann spectrum the CPPS step already computes for the same frame centre (no extra
+transform). For each `k` the check compares, inside 300 to 3400 Hz, the mean amplitude at the
+harmonics `n f / k` that are harmonics of no coarser candidate (`gcd(n, k) = 1`) with the mean
+amplitude at the harmonics of `f` (the *share*), and with the mean amplitude half-way between
+consecutive harmonics of `f / k` (the *contrast*, low on a flat or noisy spectrum); the largest
+`k` over both thresholds is taken. A second, contextual variant folded a frame whose f0 is `k`
+times the f0 reported for the previous voiced frame (within 5 %), so that a harmonic stretch
+which starts with an integer jump stays folded.
+
+**What the probe showed.** On that speaker's calls most of the high frames read high on the
+clean recording too (2,520 of 4,104 phone frames over 200 Hz read over 140 Hz clean, 1,290 are
+unvoiced clean, 294 read low clean). Their spectra hold one dominant harmonic (the third to the
+sixth of a 95 to 125 Hz f0) with the others 15 to 25 dB down (the recordings were made from a
+distance, some with the phone in a bag behind a wall), and the readings jump by 3.0 or 4.0
+times between adjacent frames (119 to 362 Hz). The share of the right divisor on his error
+frames (median 0.15 to 0.29) is no higher than on correct frames of other speakers (median
+0.17 to 0.25): one frame holds almost no evidence of his fundamental. The context (the integer
+jump) holds more, but folding on it is self-sustaining: one wrong low frame drags the rest of
+the voiced run, and then the speaker's baseline, down.
+
+Eval2 against the round 19 report, eval2b against the same engine on eval2b; separation / turn
+error / false peaks / call-score error / bands / strong read calm (phone channel):
+
+| Change | eval2 | eval2b | staged |
+|---|---|---|---|
+| none | 14.52 / 20.95 / 305 / 8.81 / 62 / 1 | 18.01 / 18.95 / 206 / 9.51 / 60 / 1 | 24.42 / 21.39 / 10 / 13.92 / 10 / 4 |
+| sieve, share 0.75 (no contrast) | 15.29 / 20.92 / 276 / 9.44 / 59 / 0 | 19.12 / 18.79 / 172 / 9.54 / 58 / 0 | 24.43 / 21.48 / 11 / 14.83 / 11 / 4 |
+| sieve, share 1.0 | 14.85 / 20.92 / 275 / 9.06 / 61 / 1 | 18.44 / 18.87 / 174 / 9.72 / 59 / 1 | 24.03 / 21.56 / 11 / 14.47 / 11 / 4 |
+| sieve, share 0.4, contrast 1.2 | 15.39 / 20.63 / 273 / 9.55 / 59 / 0 | 19.05 / 18.58 / 171 / 9.62 / 58 / 0 | 24.35 / 21.40 / 11 / 14.98 / 11 / 4 |
+| sieve, share 0.5, contrast 1.5 | 14.63 / 20.87 / 300 / 8.93 / 60 / 1 | 18.12 / 18.87 / 202 / 9.57 / 58 / 1 | 24.43 / 21.36 / 10 / 13.95 / 10 / 4 |
+| integer-jump continuation | 15.15 / 20.82 / 273 / 9.57 / 60 / 0 | 18.67 / 18.83 / 172 / 9.85 / 60 / 0 | 23.90 / 21.87 / 16 / 16.26 / 10 / 4 |
+| the same with the sieve (0.5, 1.5) | 14.69 / 21.05 / 282 / 9.29 / 61 / 0 | 18.24 / 19.03 / 177 / 9.58 / 61 / 0 | 23.92 / 21.87 / 16 / 16.69 / 10 / 4 |
+| continuation only with sieve support (share 0.15, contrast 1.0), plus the sieve (0.5, 1.5) | 14.36 / 21.01 / 291 / 9.42 / 59 / 1 | 17.74 / 19.07 / 194 / 10.09 / 58 / 1 | 24.66 / 21.29 / 9 / 13.92 / 11 / 4 |
+
+- **Frame-level sieve.** Loose thresholds remove false peaks on eval2 and eval2b (mostly
+  CREMA-D, 127 to 97 calm-turn peaks on eval2b, and Thorsten; the BERSt speaker only 62 to 55)
+  but fail the staged calls: a MELD anger call loses its 1.6 s shout (score 85 to 55 or 61) and a
+  MELD calm turn gains a peak. The contrast gate stops the folds on noisy frames (0.4 % of the
+  correct frames of other speakers folded, against 13 % without it) and passes the rule, but its
+  gain is at noise level (four false peaks on eval2b, none on the target speaker, two bands
+  fewer on each set), the clean held-out CREMA-D actors get worse (ordinal 0.373 to 0.343, AUC
+  0.731 to 0.722) and the engine about 1.5 % slower (median 1.95 to 1.98 s of CPU for 600 s of
+  audio; peak memory unchanged): not kept.
+- **Context.** The integer-jump continuation takes the BERSt false peaks from 62 to 53 but
+  breaks the staged calls (six more calm-turn peaks: VIVAE calm turns 22 to 71 after a run was
+  folded wrongly and the baseline followed; a RAVDESS call 85 to 45). Requiring sieve support
+  for the fold makes it precise (on the probe, 353 frames moved toward the clean reading
+  against 43 away) but it then barely touches the target speaker and fails eval2 and eval2b on
+  the call-score error (+7 %).
+
+The voice that motivated the round is mostly not a missing-fundamental case: its recordings
+carry one strong harmonic, so neither the frame nor the spectrum says which one. A fix for it
+would need speaker-level knowledge that does not come from the readings themselves (for
+example a low-quantile speaker f0 kept from the frames that do show the fundamental), and it
+would have to pass the staged calls, whose shouted and angry MELD turns are what every pitch
+fold so far has hurt.
+
+- D. J. Hermes, Measurement of pitch by subharmonic summation, J. Acoust. Soc. Am. 83 (1),
+  257-264 (1988).
+- H. Duifhuis, L. F. Willems and R. J. Sluyter, Measurement of pitch in speech: an
+  implementation of Goldstein's theory of pitch perception, J. Acoust. Soc. Am. 71 (6),
+  1568-1580 (1982).
