@@ -794,3 +794,49 @@ The sadness markers are real on clean speech, but the never-calm guard already k
 near 50, and a sad rule of its own adds stress to calm speech whose voicing and CPPS dip at
 sentence edges. The next step is the calm-peak side: pitch-error peaks at sentence edges are
 what both the guard change and the effort term run into.
+
+### Remaining calm peaks: a label fix, the scream plateau again, low voices (round 20)
+
+After the settling change, a step trace of the remaining calm-turn peaks (`calib peaks`, phone
+channel) showed about half of them on BERSt clips prompted neutral but spoken at the raised
+level of the corpus' speak / raise / shout protocol, which its binary shout label calls
+`no-shout`. That is a label error, not an engine one, and was fixed in the evaluation set
+([eval2b](evaluation.md#eval2b-berst-effort-from-the-recording-order)): eval2 false peaks
+305 of 896, eval2b 206 of 872 with the same engine. The engine is unchanged by this round.
+
+On eval2b the causes (216 calm turns counted on scored steps; the harness counts 206) are: the
+tracker entering the calm turn above 60 (78; 38 of them BERSt call-taker turns), raised pitch
+over the whole turn (41, CREMA-D 29), a high rule output on 40 % or more of the steps (32,
+CREMA-D 29) and single transients (65: the scream plateau feeding "screaming detected" 22,
+pitch-error steps D1 to D3 30).
+
+Measured and not kept (eval2 against the round 19 report, eval2b against the same engine on
+eval2b; separation / turn error / false peaks / call-score error / bands / strong read calm):
+
+| Change | eval2 | eval2b | staged |
+|---|---|---|---|
+| none | 14.52 / 20.95 / 305 / 8.81 / 62 / 1 | 18.01 / 18.95 / 206 / 9.51 / 60 / 1 | 24.42 / 21.39 / 10 / 13.92 / 10 / 4 |
+| scream rule input 0 unless the scream is an event (above 0.5) | 15.18 / 20.25 / 254 / 9.37 / 59 / 2 | 18.72 / 18.27 / 163 / 10.14 / 58 / 2 | 23.43 / 21.61 / 8 / 15.54 / 11 / 6 |
+| the same, but kept while half (or a quarter) of the 300 ms entry frames are in | identical to the line above | identical | identical |
+| scream rule input capped at 0.45 below the event (plateau reads 0.5 "yes", not 0.67) | 14.50 / 20.94 / 304 / 8.62 / 63 / 1 | 17.99 / 18.93 / 205 / 9.31 / 61 / 1 | 24.42 / 21.38 / 10 / 13.91 / 10 / 4 |
+| the same capped at 0.4 | 14.53 / 20.87 / 297 / 8.86 / 62 / 1 | | 24.35 / 21.39 / 10 / 13.88 / 11 / 5 |
+| speaker check folding to 1/4 and 1/5 as well as 1/2 and 1/3 | 14.58 / 20.96 / 305 / 8.80 / 63 / 1 | 18.05 / 18.96 / 207 / 9.50 / 61 / 1 | 24.42 / 21.41 / 10 / 13.92 / 10 / 4 |
+| the same, high runs followed from the 30th frame (not the 10th) | 14.57 / 20.95 / 303 / 8.79 / 63 / 1 | 18.04 / 18.95 / 205 / 9.49 / 61 / 1 | 24.42 / 21.41 / 10 / 13.92 / 10 / 4 |
+
+- **The scream plateau** (the pending score held at 0.5) is still the only not-calm cue of some
+  distressed turns: gating it out, alone this time on the settled engine, removes a quarter of
+  the eval2 false peaks but a staged sad turn falls from 65 to 26 and a shouted fear turn from
+  54 to 27. Requiring part of the entry time changes nothing: the plateau comes from the
+  smoothed score, almost never with frames over the entry level. A cap at 0.45 passes the rule
+  but moves one false peak per set, and 0.4 reads one more staged strong turn as calm: too
+  close to the edge to ship.
+- **Low voices under the phone band.** 45 of the 62 BERSt false peaks of eval2b are one male
+  speaker (mostly as the call taker) whose f0 is 80 to 110 Hz: the 300 Hz high-pass removes the
+  fundamental and the second harmonic, and through the phone channel 60 % of his voiced frames
+  read 250 to 600 Hz (clean: about a third). His readings then sit 18 to 28 semitones over his
+  baseline for a second or more. The speaker check cannot fold them: its median is fed the
+  readings themselves, which are mostly harmonics, so the frames are not "over" it; folding to
+  a quarter or a fifth, a later follow, or feeding the median the folded values changed nothing
+  on his clips. A pitch estimate that finds a missing fundamental (subharmonic summation over
+  the phone band, or a check on the spacing of the harmonics) is the next step for these
+  voices.

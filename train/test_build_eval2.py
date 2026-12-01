@@ -76,6 +76,25 @@ class MappingTest(unittest.TestCase):
         self.assertEqual((normal["intensity"], normal["expected_stress"]), ("low", 45))
         self.assertEqual(b.map_label("joy", effort="no-shout")["expected_stress"], 20)
         self.assertEqual(b.map_label("neutral", effort="no-shout")["expected_stress"], 15)
+        # A raised voice not judged a shout: not calm, below a shout.
+        raised = b.map_label("neutral", effort="raised")
+        self.assertEqual((raised["emotion"], raised["affect"], raised["expected_stress"]),
+                         ("raised", "neutral", 45))
+        self.assertEqual(b.map_label("joy", effort="raised")["emotion"], "raised")
+        angry = b.map_label("anger", effort="raised")
+        self.assertEqual((angry["emotion"], angry["intensity"], angry["expected_stress"]),
+                         ("anger", "medium", 60))
+        self.assertIsNone(b.map_label("surprise", effort="raised"))
+
+    def test_berst_effort_from_position(self):
+        # Only the first chunk of a recording is normal effort; a later no-shout is raised.
+        self.assertEqual(b.berst_effort("no-shout", 0), "no-shout")
+        self.assertEqual(b.berst_effort("no-shout", 1), "raised")
+        self.assertEqual(b.berst_effort("no-shout", 2), "raised")
+        self.assertEqual(b.berst_effort("shout", 0), "shout")
+        self.assertEqual(b.berst_effort("shout", 2), "shout")
+        # The first mapping: every no-shout chunk is normal effort.
+        self.assertEqual(b.berst_effort("no-shout", 1, binary=True), "no-shout")
 
     def test_unused(self):
         self.assertIsNone(b.map_label("happy", "HI"))
