@@ -91,6 +91,9 @@ pub enum CalibCmd {
         /// Settle time of the lag-aware metrics, seconds.
         #[arg(long, value_name = "SECONDS", default_value_t = eval::DEFAULT_SETTLE_S)]
         settle: f64,
+        /// Simulated telephone channel (see `--phone` of `eval`).
+        #[arg(long, value_name = "PROFILE", default_value = "none")]
+        phone: crate::phone::PhoneProfile,
     },
     /// Fit memberships and rule weights on FIT dumps; report on the others.
     Fit {
@@ -231,7 +234,8 @@ pub fn run(cmd: CalibCmd) -> Result<(), String> {
             audio,
             out,
             settle,
-        } => run_dump(&labels, &audio, &out, settle),
+            phone,
+        } => run_dump(&labels, &audio, &out, settle, &phone),
         CalibCmd::Fit {
             fit,
             report,
@@ -542,7 +546,13 @@ fn load_dump(path: &Path) -> Result<Vec<CallDump>, String> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn run_dump(labels: &Path, audio_dir: &Path, out: &Path, settle: f64) -> Result<(), String> {
+fn run_dump(
+    labels: &Path,
+    audio_dir: &Path,
+    out: &Path,
+    settle: f64,
+    phone: &crate::phone::PhoneProfile,
+) -> Result<(), String> {
     let files =
         eval::label_files(labels).map_err(|e| format!("cannot list {}: {e}", labels.display()))?;
     let mut calls = Vec::new();
@@ -554,6 +564,7 @@ fn run_dump(labels: &Path, audio_dir: &Path, out: &Path, settle: f64) -> Result<
             continue;
         }
         let audio = wav::read_wav(&wav_path).map_err(|e| format!("{}: {e}", wav_path.display()))?;
+        let audio = phone.apply_audio(audio);
         calls.push(dump_call(&name, &label, &audio));
     }
     let engine_tracks: Vec<Vec<StressPoint>> = calls.iter().map(engine_track).collect();

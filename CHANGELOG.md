@@ -20,6 +20,9 @@ All notable changes to magpie are listed here. The format follows
   `EventDetector::push_input` and `events::trace` (with `calib-trace`) make the replay
   exact. FSD50K clip credits ship in `docs/ATTRIBUTION-FSD50K.md`.
 
+- **`calib dump --phone <profile>`**: the calibration trace of the clean acted calls can be
+  recorded through the simulated telephone channel (default `none`, as before).
+
 ### Changed
 
 - **Possibly restricted speech must be sustained** (numeric change in `Frame::restricted_speech`
