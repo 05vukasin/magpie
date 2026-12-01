@@ -13,7 +13,7 @@
 )]
 
 use magpie::baseline::SpeakerBaseline;
-use magpie::events::{EventConfig, EventDetector, EventScores, REASON_NAMES};
+use magpie::events::{EventConfig, EventDetector, EventInput, EventScores, REASON_NAMES};
 use magpie::frame::FrameFeatures;
 use magpie::modulation::ModFeatures;
 
@@ -477,12 +477,17 @@ fn laughing(k: u64, j: u64) -> (FrameFeatures, ModFeatures) {
     (f, laugh_mod(k))
 }
 
-/// Sobbing, frame `j` of the cry: cycles of 1.25 s (0.8 Hz), a 750 ms voiced burst 5 st above
-/// the median with low voicing probability and collapsed CPPS, then a 500 ms noisy inhalation.
+/// Raise of the crying voice over the speaker's median, semitones: about 340 Hz for the
+/// fictional speaker, high for the population too (crying clips sit near 400 Hz).
+const CRY_RISE: f32 = 12.0;
+
+/// Sobbing, frame `j` of the cry: cycles of 1.25 s (0.8 Hz), a 750 ms voiced burst
+/// [`CRY_RISE`] above the median with low voicing probability and collapsed CPPS, then a
+/// 500 ms noisy inhalation.
 fn crying(k: u64, j: u64) -> (FrameFeatures, ModFeatures) {
     let f = if j % 125 < 75 {
         FrameFeatures {
-            f0_st: Some(F0 + 5.0),
+            f0_st: Some(F0 + CRY_RISE),
             voicing_p: 0.6,
             cpps: Some(6.0),
             ..normal(k)
@@ -608,10 +613,12 @@ fn laugh_ends_after_the_exit_time() {
     let (mut d, mut k) = primed_mod(&b);
     run_mod(&mut d, &b, &mut k, 150, laughing);
     let out = run_mod(&mut d, &b, &mut k, 200, speaking);
-    // A short gap is merged into the event, then it ends.
+    // A short gap is merged into the event, then it ends. Ordinary speech keeps a
+    // sub-threshold laugh score (its syllable train is only partly regular, inside the fitted
+    // regularity ramp), but no event.
     assert!(out.first().is_some_and(|s| s.laugh > 0.5));
     let last = out.last().copied().unwrap_or_default();
-    assert!(last.laugh < 0.2, "laugh {}", last.laugh);
+    assert!(last.laugh <= 0.45, "laugh {}", last.laugh);
 }
 
 #[test]
@@ -653,7 +660,9 @@ fn irregular_speech_is_neither_laugh_nor_cry() {
     let mut d = EventDetector::default();
     let mut k = 0;
     let out = run_mod(&mut d, &b, &mut k, 2000, speaking);
-    assert!(max_of(&out, |s| s.laugh) < 0.2);
+    // Laughing: no event; the fitted regularity ramp (CV 0.3 to 0.55) leaves this partly
+    // regular syllable train (CV 0.45) a sub-threshold score.
+    assert!(max_of(&out, |s| s.laugh) <= 0.45);
     assert!(max_of(&out, |s| s.cry) < 0.2);
     assert!(max_of(&out, |s| s.shout) < 0.2);
     assert!(max_of(&out, |s| s.scream) < 0.2);
@@ -736,4 +745,91 @@ fn same_input_gives_same_output_with_modulation() {
         })
         .collect();
     assert_eq!(xs, ys);
+}
+
+/// A maker of one frame and its modulation cues, `(k, j)` as in [`run_mod`].
+type Maker = fn(u64, u64) -> (FrameFeatures, ModFeatures);
+
+#[test]
+fn push_input_replays_push_with() {
+    let b = warm_baseline();
+    let mut a = EventDetector::default();
+    let mut c = EventDetector::default();
+    let mut k = 0;
+    let makers: [Maker; 4] = [speaking, laughing, crying, high_rough];
+    for make in makers {
+        for j in 0..300 {
+            let (f, m) = make(k, j);
+            let x = a.push_with(&f, Some(&m), &b);
+            let y = c.push_input(&EventInput::new(&f, Some(&m), &b));
+            assert_eq!(x, y);
+            k += 1;
+        }
+    }
+}
+
+/// A baseline warmed on a voice already at `f0` semitones (a caller crying from the first
+/// word): voiced, weakly periodic frames.
+fn baseline_at(f0: f32) -> SpeakerBaseline {
+    let mut b = SpeakerBaseline::default();
+    for k in 0..1500 {
+        b.update(&FrameFeatures {
+            f0_st: Some(f0 + 0.9 * wobble(k)),
+            voicing_p: 0.6,
+            ..normal(k)
+        });
+    }
+    b
+}
+
+/// Voiced sob bursts at `f0` (low voicing probability) with pauses between, paced at 0.8 Hz.
+fn sobs_at(f0: f32, k: u64, j: u64) -> (FrameFeatures, ModFeatures) {
+    let f = if j % 125 < 75 {
+        FrameFeatures {
+            f0_st: Some(f0 + 0.9 * wobble(k)),
+            voicing_p: 0.6,
+            ..normal(k)
+        }
+    } else {
+        pause(k)
+    };
+    (f, sob_mod(k))
+}
+
+fn max_cry(cfg: EventConfig, b: &SpeakerBaseline, f0: f32) -> f32 {
+    let mut d = EventDetector::new(cfg);
+    let mut out = 0.0f32;
+    for j in 0..600 {
+        let (f, m) = sobs_at(f0, j, j);
+        out = out.max(d.push_with(&f, Some(&m), b).cry);
+    }
+    out
+}
+
+#[test]
+fn crying_from_the_first_word_reads_against_the_population_prior() {
+    // The baseline IS the crying voice (21 st, about 340 Hz): no rise over it.
+    let b = baseline_at(F0 + CRY_RISE);
+    let cfg = EventConfig::default();
+    assert!(max_cry(cfg, &b, F0 + CRY_RISE) > 0.5);
+    // Measured against the speaker's own baseline only, it is not crying.
+    let own_only = EventConfig {
+        cry_prior_st: f32::INFINITY,
+        ..cfg
+    };
+    assert!(max_cry(own_only, &b, F0 + CRY_RISE) <= 0.5);
+}
+
+#[test]
+fn a_rise_inside_the_population_range_is_not_crying_pitch() {
+    // A rise of 5 st from a usual 9 st voice stays at about 225 Hz: usual for the population,
+    // so the absolute condition keeps it from counting as crying pitch.
+    let b = warm_baseline();
+    let cfg = EventConfig::default();
+    assert!(max_cry(cfg, &b, F0 + 5.0) <= 0.5);
+    let no_absolute = EventConfig {
+        cry_abs_hi_st: f32::INFINITY,
+        ..cfg
+    };
+    assert!(max_cry(no_absolute, &b, F0 + 5.0) > 0.5);
 }

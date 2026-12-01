@@ -13,9 +13,10 @@ cargo run --release -p magpie-cli -- eval --labels labels/ --audio audio/
 magpie-cli analyze <file.wav> [--speaker-turns turns.json] [--json]
 ```
 
-Reads a 16-bit PCM or 32-bit float WAV file (mono, or channels averaged to mono) at 16 kHz or
-8 kHz (upsampled to 16 kHz by linear interpolation; other rates are an error, convert them
-first, for example `ffmpeg -i in.mp3 -ar 16000 -ac 1 out.wav`). The whole file is speaker 0
+Reads a 16-bit PCM or 32-bit float WAV file (mono, or channels averaged to mono) at any rate
+from 4 to 384 kHz: 16 kHz is used as it is, 8 kHz is upsampled by linear interpolation and any
+other rate (22.05, 44.1, 48 kHz, ...) goes through a deterministic windowed-sinc resampler
+(encoded audio needs a WAV copy first, for example `ffmpeg -i in.mp3 -ar 16000 -ac 1 out.wav`). The whole file is speaker 0
 unless speaker turns are given:
 
 ```json

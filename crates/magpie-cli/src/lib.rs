@@ -7,6 +7,8 @@
 #[cfg(feature = "calib")]
 pub mod calib;
 pub mod eval;
+#[cfg(feature = "calib")]
+pub mod events_calib;
 pub mod phone;
 pub mod run;
 pub mod wav;
