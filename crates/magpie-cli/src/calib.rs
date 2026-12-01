@@ -5,7 +5,8 @@
 //! (`magpie::fuzzy::trace`), which records the rule inputs of every scored step. The
 //! calibration then replays the rules offline on those inputs: the fuzzy stress of each step,
 //! the same stress tracker as the engine (a random-walk Kalman filter, process noise 15 per
-//! second, measurement noise 120, weighted by the speech share) and the mean stress per turn.
+//! second, measurement noise 120, weighted by the speech share, settling toward the speaker's
+//! slow level while not heard) and the mean stress per turn.
 //! With the shipped constants the replay gives the engine's own stress (checked by `dump`), so
 //! a change of memberships or rule weights can be scored in a fraction of a second instead of
 //! a full engine run. The one thing a replay cannot see is feedback: the engine freezes its
@@ -224,6 +225,46 @@ pub enum CalibCmd {
         #[arg(long, value_name = "DIR")]
         audio: Vec<PathBuf>,
     },
+    /// Every step of every labelled turn of the eval2 calls (and the staged calls) with the
+    /// rule inputs, the fuzzy outcome and the tracker, as JSON lines, to find where the
+    /// highest stress of calm turns comes from (see `crate::peaks`).
+    Peaks {
+        /// The eval2 set (the output directory of `train/build_eval2.py` or its `calls/`).
+        #[arg(long, value_name = "DIR")]
+        set: PathBuf,
+        /// The staged calls: their label directory.
+        #[arg(long, value_name = "DIR", requires = "staged_audio")]
+        staged_labels: Option<PathBuf>,
+        /// The audio directory of the staged calls.
+        #[arg(long, value_name = "DIR", requires = "staged_labels")]
+        staged_audio: Option<PathBuf>,
+        /// Simulated telephone channel (see `--phone` of `eval`).
+        #[arg(long, value_name = "PROFILE", default_value = "none")]
+        phone: crate::phone::PhoneProfile,
+        /// Output, one JSON object per turn.
+        #[arg(long, value_name = "OUT_JSONL")]
+        out: PathBuf,
+    },
+}
+
+/// Runs `calib peaks`.
+fn run_peaks(cmd: CalibCmd) -> Result<(), String> {
+    let CalibCmd::Peaks {
+        set,
+        staged_labels,
+        staged_audio,
+        phone,
+        out,
+    } = cmd
+    else {
+        return Err("not the peaks subcommand".to_owned());
+    };
+    crate::peaks::run(
+        &set,
+        staged_labels.as_deref().zip(staged_audio.as_deref()),
+        &phone,
+        &out,
+    )
 }
 
 /// Runs a `calib` subcommand.
@@ -260,6 +301,7 @@ pub fn run(cmd: CalibCmd) -> Result<(), String> {
             start.as_deref(),
         ),
         CalibCmd::Priors { labels, audio } => run_priors(&labels, &audio),
+        peaks @ CalibCmd::Peaks { .. } => run_peaks(peaks),
         CalibCmd::EventsDump {
             manifest,
             phone,
@@ -629,19 +671,40 @@ pub fn engine_track(call: &CallDump) -> Vec<StressPoint> {
         .collect()
 }
 
-/// The stress track of a call replayed with `model` and the engine's tracker.
+/// While a speaker is not heard, a tracked stress above their slow level keeps
+/// `exp(-gap / tau)` of its distance to it (the engine's settling, see `magpie::engine`).
+pub const STRESS_REVERT_TAU_S: f64 = 20.0;
+/// Time constant of the slow stress level, seconds of scored steps.
+pub const STRESS_LEVEL_TAU_S: f64 = 30.0;
+/// The shortest gap between two steps of a speaker that counts as not heard, seconds.
+pub const REVERT_MIN_GAP_S: f64 = 0.3;
+/// Step of the engine, seconds.
+const STEP_S: f64 = 0.1;
+
+/// The stress track of a call replayed with `model` and the engine's tracker (with its
+/// settling while a speaker is not heard).
 pub fn replay(call: &CallDump, model: &Model<'_>) -> Vec<StressPoint> {
-    let mut trackers: BTreeMap<u32, (Kalman, Option<f64>)> = BTreeMap::new();
+    let mut trackers: BTreeMap<u32, (Kalman, Option<f64>, Option<f32>)> = BTreeMap::new();
+    let level_rate = (1.0 - (-STEP_S / STRESS_LEVEL_TAU_S).exp()) as f32;
     call.steps
         .iter()
         .map(|s| {
-            let (kalman, last) = trackers
+            let (kalman, last, level) = trackers
                 .entry(s.speaker)
-                .or_insert_with(|| (Kalman::new(STRESS_KALMAN), None));
+                .or_insert_with(|| (Kalman::new(STRESS_KALMAN), None, None));
             let dt = last.map_or(0.0, |l| (s.t - l).max(0.0));
             *last = Some(last.map_or(s.t, |l| l.max(s.t)));
+            if dt >= REVERT_MIN_GAP_S
+                && let (Some(l), Some(x)) = (*level, kalman.value())
+                && x > l
+            {
+                kalman.revert(l, (-dt / STRESS_REVERT_TAU_S).exp() as f32);
+            }
             let stress = if let Some(inputs) = &s.inputs {
                 kalman.step(dt, model.stress(inputs), s.speech);
+                if let Some(x) = kalman.value() {
+                    *level = Some(level.map_or(x, |l| l + (x - l) * level_rate));
+                }
                 kalman.value()
             } else {
                 kalman.predict(dt);

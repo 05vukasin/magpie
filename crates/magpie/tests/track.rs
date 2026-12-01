@@ -374,3 +374,22 @@ fn beta_ignores_nan_and_bad_input() {
     assert_eq!(b, before);
     assert!(b.p().is_finite() && b.std().is_finite());
 }
+
+#[test]
+fn kalman_revert_moves_the_value_and_keeps_the_variance() {
+    let mut k = kalman(15.0, 120.0);
+    k.revert(40.0, 0.5);
+    assert_eq!(k.value(), None);
+    k.update(80.0, 1.0);
+    let p = k.variance();
+    k.revert(40.0, 0.5);
+    assert_eq!(k.value(), Some(60.0));
+    assert_eq!(k.variance(), p);
+    k.revert(40.0, 2.0);
+    assert_eq!(k.value(), Some(60.0));
+    k.revert(f32::NAN, 0.5);
+    k.revert(40.0, f32::NAN);
+    assert_eq!(k.value(), Some(60.0));
+    k.revert(40.0, 0.0);
+    assert_eq!(k.value(), Some(40.0));
+}

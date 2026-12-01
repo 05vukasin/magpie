@@ -9,6 +9,8 @@ pub mod calib;
 pub mod eval;
 #[cfg(feature = "calib")]
 pub mod events_calib;
+#[cfg(feature = "calib")]
+pub mod peaks;
 pub mod phone;
 pub mod run;
 pub mod wav;

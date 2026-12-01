@@ -252,6 +252,25 @@ fn whisper_is_constrained_and_never_calm() {
 }
 
 #[test]
+fn guard_never_pulls_a_high_reading_down() {
+    // raised pitch in the shouting range with a flatter spectrum, read over a second that is
+    // mostly unvoiced (a sentence edge): high stays high, the guard adds no medium
+    let r = dev(deviation::Inputs {
+        pitch_dev_st: Some(10.0),
+        tilt_dev_db: Some(4.0),
+        voicing: Some(0.1),
+        speech_mod: Some(0.8),
+        ..neutral()
+    });
+    assert!(r.constrained > 0.9);
+    assert!(r.degrees.high > 0.99);
+    assert!(r.degrees.medium < 1e-6, "{}", r.degrees.medium);
+    assert!(r.degrees.low < 0.1);
+    let s = r.stress.expect("stress");
+    assert!(s > 80.0, "{s}");
+}
+
+#[test]
 fn whisper_with_usual_pitch_is_still_not_calm() {
     // the calm rules fire fully, the guard still keeps stress out of low
     let r = dev(deviation::Inputs {

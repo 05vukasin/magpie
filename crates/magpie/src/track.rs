@@ -202,6 +202,18 @@ impl Kalman {
         }
     }
 
+    /// Moves the estimate toward `target`, keeping the share `keep` (clamped to 0..1) of its
+    /// distance; the variance is unchanged. Nothing happens before the first measurement or
+    /// with a non-finite `target` or `keep`.
+    pub fn revert(&mut self, target: f32, keep: f32) {
+        if let Some(x) = self.x
+            && target.is_finite()
+            && keep.is_finite()
+        {
+            self.x = Some(target + (x - target) * keep.clamp(0.0, 1.0));
+        }
+    }
+
     /// The current estimate, `None` before the first measurement.
     pub fn value(&self) -> Option<f32> {
         self.x
