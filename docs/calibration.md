@@ -646,3 +646,77 @@ speech only weakly (with the guard and the 2 s reading, high-intensity turns 63.
 60.6, low 56.8). A cue that tells a missing pitch reading from calm speech, or one that
 separates sadness from calm after the phone channel, is needed before the strong level can rise
 without new errors.
+
+### Calm turns with a stress peak: the tracker carried the previous turn (shipped)
+
+On eval2 (phone channel) 342 of 896 calm turns held a reading above 60, most of them in the
+first second of the turn. A step trace of the engine (`magpie-cli calib peaks`, built with the
+`calib` feature: every step of every labelled turn with the rule inputs, the fuzzy stress before
+the tracker, the rules that fired and their strengths, the never-calm guard's degree and the
+tracker before and after) was tabulated by what raised each calm turn's highest reading (352
+turns counted on scored steps, the harness's tail window gives 342):
+
+| Cause of the calm turn's highest reading | BERSt | CREMA-D | Thorsten | Emo-DB | staged | All |
+|---|---:|---:|---:|---:|---:|---:|
+| Carry-over: the turn starts above 60 from the speaker's previous turn | 98 | 44 | 4 | 1 | 4 | 151 |
+| Raised pitch over the whole turn (turn median +3 st or more) | 62 | 37 | 1 | 0 | 4 | 104 |
+| A high rule output on 40 % or more of the turn's steps | 10 | 25 | 0 | 0 | 0 | 35 |
+| A transient in the first second (pitch-error steps, the guard without pitch) | 0 | 28 | 2 | 0 | 1 | 31 |
+| A transient later in the turn (mostly the scream plateau) | 4 | 19 | 7 | 0 | 1 | 31 |
+
+So the peaks at turn starts were mostly not single pitch-error steps: the stress tracker, a
+random walk, kept a speaker's level unchanged across the other speaker's turn, so a calm turn
+following a raised one started high. The raised whole turns are mostly acted neutral clips
+spoken with a raised voice (the shout detector fires on them), a property of the clips rather
+than an engine error.
+
+Two changes ship together (see "Tracking" in the [`engine` module docs](../crates/magpie/src/engine.rs)):
+
+- **Settling while not heard.** While a speaker is not heard (any gap of 0.3 s or more between
+  their steps), a tracked stress above their slow level (an exponential mean of their tracked
+  stress over 30 s of scored steps) keeps `exp(-gap / 20 s)` of its distance to that level. A
+  stress below the level is left alone. Time constants of 15 and 20 s pass the acceptance rule
+  (30 s adds one staged false peak); reverting in both directions, or toward a fixed 40, takes
+  the carried stress out of strong calls too (call-score error +6 to +16 %).
+- **The never-calm guard raises medium only by the part not already high** (`f c (1 - high)`
+  instead of `f c`), so restricted-speech evidence at a sentence edge never pulls a high reading
+  down. Measured alone in an earlier round it pushed one staged calm turn from 59.9 to 60.4;
+  with the settling that turn no longer starts from its speaker's earlier level.
+
+| Phone channel | Before | After |
+|---|---:|---:|
+| eval2 calm / strong mean | 46.0 / 59.3 | 45.1 / 59.6 |
+| eval2 separation (lag-aware) | 13.4 (15.1) | 14.5 (16.3) |
+| eval2 turn stress error (lag-aware) | 21.3 (21.1) | 21.0 (20.8) |
+| eval2 false peaks | 342 / 896 | 305 / 896 |
+| eval2 call-score error | 8.68 | 8.81 |
+| eval2 bands | 61 / 86 | 62 / 86 |
+| eval2 strong turns read as calm | 1 / 514 | 1 / 514 |
+| staged calm / strong mean | 32.3 / 55.9 | 32.1 / 56.5 |
+| staged separation | 23.6 | 24.4 |
+| staged turn stress error | 21.8 | 21.4 |
+| staged false peaks | 10 / 94 | 10 / 94 |
+| staged call-score error | 14.08 | 13.92 |
+| staged bands | 10 / 18 | 10 / 18 |
+| staged strong turns read as calm | 4 / 69 | 4 / 69 |
+
+Carry-over peaks fall from 151 to 105 (CREMA-D 44 to 21); the other causes stay (raised whole
+turns 104 to 102, transients 62 to 67, as the guard change lets a few high readings stay high).
+Per source the calm mean moves 50.7 to 50.2 (BERSt), 44.2 to 43.1 (CREMA-D), 39.1 to 41.2
+(Emo-DB, 19 turns) and 45.8 to 46.0 (Thorsten). On the clean held-out actors (no phone channel)
+the ordinal correlation moves 0.370 to 0.373 and the AUC 0.729 to 0.731 (CREMA-D), 0.436 to
+0.439 and 0.734 to 0.737 (Emo-DB). Speed and memory are unchanged within 1 %.
+
+Measured and not kept:
+
+- **Clearing the one-second rule window at a turn start** (its frames are the previous turn's
+  tail): the first voiced frames of a new turn carry onset pitch errors that the old window had
+  diluted (a calm turn read +11 st for 0.8 s), staged calm mean 32.3 to 38.3, separation -30 %.
+- **Weighting a turn's first second by the share of the window that belongs to it**: calm
+  turns entering high stay high longer (false peaks 342 to 364), staged call-score error +24 %.
+- **Retried on top of the shipped change**: the pitch-free effort rule (no pitch reading, effort
+  z 1.5 to 2.5, tracker weight x0.25) adds one staged false peak (eval2 305 to 311); the
+  never-calm guard on sustained restricted speech with the sad-like exception (CPPS over all
+  speech and voicing within speech under the speaker's own) raises separation to 17.7 but reads
+  6 more strong eval2 turns and 3 more staged turns as calm, with or without the veto of the
+  shouting-range pitch on a darker spectrum.

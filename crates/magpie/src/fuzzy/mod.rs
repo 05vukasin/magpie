@@ -322,9 +322,10 @@ pub struct RuleBase<'a> {
     /// Memberships of low, medium and high stress on 0 to 100.
     pub stress_terms: [Mf; 3],
     /// The constrained guard. With `f > 0` and constrained at `c`, after the rules the low stress
-    /// activation is capped at `1 - c` and the medium one raised to at least `f * c`, so
-    /// restricted speech never reads as calm (and has a stress even when no stress rule could
-    /// run). 0 turns it off, as in the reference prototype, which only reports it separately.
+    /// activation is capped at `1 - c` and the medium one raised to at least `f * c * (1 - h)`,
+    /// `h` being the high activation, so restricted speech never reads as calm (and has a
+    /// stress even when no stress rule could run) and never pulls a high reading down toward
+    /// medium. 0 turns it off, as in the reference prototype, which only reports it separately.
     pub constrained_floor: f32,
 }
 
@@ -647,7 +648,9 @@ impl<'a> Engine<'a> {
         if floor > 0.0 && constrained > 0.0 {
             let c = constrained.min(1.0);
             let low = act[0].min(1.0 - c);
-            let medium = act[1].max(floor * c);
+            // the guard raises medium only by the part not already high, so restricted-speech
+            // evidence never pulls a high reading down
+            let medium = act[1].max(floor * c * (1.0 - act[2]));
             // exact comparison on purpose: did the guard change a degree at all?
             #[allow(clippy::float_cmp)]
             let changed = low != act[0] || medium != act[1];

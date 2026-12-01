@@ -104,6 +104,17 @@
 //! half-widths of the last scored step combined in quadrature with the tracker's standard
 //! deviation, clamped to 0..100.
 //!
+//! **Not heard, the stress settles.** A random walk keeps its value across any time, so a
+//! speaker's next turn used to start from the level of their previous one, however long ago:
+//! on the second evaluation set this carry-over was the largest single source of calm turns
+//! with a stress peak above 60 (151 of 352). While the speaker is not heard (any gap of
+//! [`REVERT_MIN_GAP_S`] or more between their steps: other speakers, [`Engine::silence`]) a
+//! tracked stress above the speaker's slow level (an exponential mean of their tracked stress
+//! over [`STRESS_LEVEL_TAU_S`] of scored steps) moves toward it, keeping `exp(-gap / 20 s)` of
+//! the distance ([`STRESS_REVERT_TAU_S`]): a deviation halves in about 14 s without the
+//! speaker. A stress below the level is left alone, so a calm speaker is not lifted and an
+//! aroused speaker's next turn is still picked up by the grown variance.
+//!
 //! Arousal is `0.5 + A / 4` clamped to 0..1, with `A` the weighted mean of the robust z of
 //! pitch (weight 0.45), pitch range (0.20), spectral flatness (minus the alpha z, 0.20) and
 //! level (0.15, weak because of phone gain control), each z clamped to plus or minus 4 and
@@ -323,6 +334,87 @@ use crate::rate::{RateConfig, RateFeatures, RateTracker};
 use crate::score::{CallScore, Reading, ScoreBuilder, Step, VocalEvents};
 use crate::track::{Kalman, KalmanConfig};
 
+/// Recording of every step of the engine on this thread (the rule inputs, the fuzzy outcome
+/// and the stress tracker before and after), for the diagnostics of `magpie-cli calib peaks`.
+/// Compiled only with the `calib-trace` feature and off until [`trace::start`] is called, so a
+/// normal build carries no trace code at all.
+#[cfg(feature = "calib-trace")]
+pub mod trace {
+    use std::cell::{Cell, RefCell};
+
+    use crate::fuzzy::deviation::N_VARS;
+
+    /// One step of one speaker.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct StepTrace {
+        /// Speaker id.
+        pub speaker: u32,
+        /// End of the step, ms.
+        pub t_ms: u64,
+        /// Whether the rules ran on the step.
+        pub scored: bool,
+        /// Speech share of the step.
+        pub speech: f32,
+        /// Speech share of the last second (the rule window).
+        pub block_speech: f32,
+        /// Voiced share of the last second.
+        pub block_voiced: f32,
+        /// The rule inputs (all None when the step was not scored).
+        pub inputs: [Option<f32>; N_VARS],
+        /// The fuzzy stress of the step, before the tracker.
+        pub raw: Option<f32>,
+        /// Degrees of low, medium and high stress.
+        pub degrees: [f32; 3],
+        /// The step's own constrained degree (what the never-calm guard read).
+        pub constrained: f32,
+        /// Rules that fired, with their strengths.
+        pub fired: Vec<(&'static str, f32)>,
+        /// Tracked stress before the step.
+        pub before: Option<f32>,
+        /// Tracker variance before the step's prediction.
+        pub var_before: f32,
+        /// Seconds since the previous step of this speaker.
+        pub dt: f64,
+        /// Weight of the measurement in the tracker.
+        pub weight: f32,
+        /// Tracked stress after the step.
+        pub after: Option<f32>,
+    }
+
+    thread_local! {
+        static ON: Cell<bool> = const { Cell::new(false) };
+        static BUF: RefCell<Vec<StepTrace>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Starts recording on this thread (and drops anything recorded before).
+    pub fn start() {
+        BUF.with(|b| b.borrow_mut().clear());
+        ON.with(|on| on.set(true));
+    }
+
+    /// Stops recording on this thread and drops what was recorded.
+    pub fn stop() {
+        ON.with(|on| on.set(false));
+        BUF.with(|b| b.borrow_mut().clear());
+    }
+
+    /// Takes the steps recorded since the last call (oldest first).
+    pub fn take() -> Vec<StepTrace> {
+        BUF.with(|b| std::mem::take(&mut *b.borrow_mut()))
+    }
+
+    /// Whether recording is on.
+    pub(super) fn on() -> bool {
+        ON.with(Cell::get)
+    }
+
+    pub(super) fn record(rec: StepTrace) {
+        if on() {
+            BUF.with(|b| b.borrow_mut().push(rec));
+        }
+    }
+}
+
 /// Settings of the engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EngineConfig {
@@ -478,6 +570,13 @@ const CONSTRAINED_HOLD_FRAMES: usize = 300;
 const CONSTRAINED_HOLD_SHARE: (f32, f32) = (0.6, 0.8);
 /// Stress tracker: the arousal preset scaled from 0..1 to 0..100.
 const STRESS_KALMAN: KalmanConfig = KalmanConfig { q: 15.0, r: 120.0 };
+/// While a speaker is not heard, a tracked stress above their slow level keeps
+/// `exp(-gap / tau)` of its distance to it; tau in seconds (see "Tracking" in the module docs).
+const STRESS_REVERT_TAU_S: f64 = 20.0;
+/// Time constant of a speaker's slow stress level, seconds of scored steps.
+const STRESS_LEVEL_TAU_S: f64 = 30.0;
+/// The shortest gap between two steps of a speaker that counts as not heard, seconds.
+const REVERT_MIN_GAP_S: f64 = 0.3;
 /// Arousal weights of the robust z of pitch, pitch range, flatness and level.
 const AROUSAL_WEIGHTS: [f64; 4] = [0.45, 0.20, 0.20, 0.15];
 /// Each arousal z is clamped to plus or minus this.
@@ -1462,6 +1561,10 @@ struct BlockSummary {
     db: Option<f32>,
     cpps: Option<f32>,
     voicing_speech: f32,
+    /// Speech frames over the frames of a full block.
+    speech_share: f32,
+    /// Voiced frames over the frames of a full block.
+    voiced_share: f32,
 }
 
 /// The last [`BLOCK_FRAMES`] frames of one speaker. The level, pitch, spectral and voicing
@@ -1543,6 +1646,8 @@ impl Block {
             db,
             cpps,
             voicing_speech: ratio(voiced, speech),
+            speech_share: ratio(speech, BLOCK_FRAMES),
+            voiced_share: ratio(voiced, BLOCK_FRAMES),
         }
     }
 }
@@ -1567,6 +1672,12 @@ struct StepStats {
     speech: f32,
     voicing: f32,
     voicing_speech: f32,
+    /// Speech share of the last second (reported in the step trace).
+    #[cfg_attr(not(feature = "calib-trace"), allow(dead_code))]
+    block_speech: f32,
+    /// Voiced share of the last second (reported in the step trace).
+    #[cfg_attr(not(feature = "calib-trace"), allow(dead_code))]
+    block_voiced: f32,
     pause_ratio: f32,
     f0: Option<f32>,
     alpha: Option<f32>,
@@ -1625,6 +1736,8 @@ struct Analysis {
     flat: FlatDetector,
     /// Call time of the latest voiced frame of any other speaker, as of the current push, ms.
     other_end_ms: Option<u64>,
+    /// Slow level of the tracked stress (see "Tracking" in the module docs).
+    level: Option<f32>,
 }
 
 /// One speaker: its two front ends, their join and its analysis (split so all can be
@@ -1706,6 +1819,7 @@ impl Speaker {
                 scratch: Vec::with_capacity(RANGE_FRAMES),
                 flat: FlatDetector::new(shared.frames, shared.hop_s()),
                 other_end_ms: None,
+                level: None,
             },
         }
     }
@@ -1814,6 +1928,8 @@ impl Analysis {
             speech: ratio(speech_frames, frames),
             voicing: ratio(acc.voiced, frames),
             voicing_speech: block.voicing_speech,
+            block_speech: block.speech_share,
+            block_voiced: block.voiced_share,
             pause_ratio: ratio(pauses, held.len()),
             f0: block.f0,
             alpha: block.alpha,
@@ -1851,9 +1967,29 @@ impl Analysis {
             .last_t_ms
             .map_or(0.0, |last| ms_to_s(t_ms.saturating_sub(last)));
         self.last_t_ms = Some(self.last_t_ms.map_or(t_ms, |last| last.max(t_ms)));
+        self.settle(dt);
         let outcome = if dev.warm && st.speech >= MIN_SPEECH {
             Some(self.score_step(shared, &st, &dev, &ev, dt))
         } else {
+            #[cfg(feature = "calib-trace")]
+            trace::record(trace::StepTrace {
+                speaker: self.id,
+                t_ms,
+                scored: false,
+                speech: st.speech,
+                block_speech: st.block_speech,
+                block_voiced: st.block_voiced,
+                inputs: [None; deviation::N_VARS],
+                raw: None,
+                degrees: [0.0; 3],
+                constrained: 0.0,
+                fired: Vec::new(),
+                before: self.stress.value(),
+                var_before: self.stress.variance(),
+                dt,
+                weight: 0.0,
+                after: self.stress.value(),
+            });
             self.stress.predict(dt);
             self.arousal.predict(dt);
             None
@@ -1931,6 +2067,15 @@ impl Analysis {
         };
         let sd = self.input_sd(shared);
         let mut out = shared.fuzzy.infer_band(&inputs.to_array(), &sd.to_array());
+        #[cfg(feature = "calib-trace")]
+        let traced = trace::on().then(|| {
+            (
+                inputs.to_array(),
+                out,
+                self.stress.value(),
+                self.stress.variance(),
+            )
+        });
         // the guard inside the rules read this step's degree; what is reported as possibly
         // restricted speech is the sustained part only
         let gate = self.hold.gate();
@@ -1943,6 +2088,31 @@ impl Analysis {
         self.stress.step(dt, out.stress, st.speech);
         self.arousal
             .step(dt, arousal_measure(dev.arousal_z), st.speech);
+        if let Some(x) = self.stress.value() {
+            let a = crate::narrow(1.0 - (-shared.hop_s() / STRESS_LEVEL_TAU_S).exp());
+            self.level = Some(self.level.map_or(x, |level| level + (x - level) * a));
+        }
+        #[cfg(feature = "calib-trace")]
+        if let Some((x, raw, before, var_before)) = traced {
+            trace::record(trace::StepTrace {
+                speaker: self.id,
+                t_ms: self.acc.end_sample / samples_per_ms(),
+                scored: true,
+                speech: st.speech,
+                block_speech: st.block_speech,
+                block_voiced: st.block_voiced,
+                inputs: x,
+                raw: raw.stress,
+                degrees: [raw.degrees.low, raw.degrees.medium, raw.degrees.high],
+                constrained: raw.constrained,
+                fired: raw.fired().iter().map(|f| (f.name, f.strength)).collect(),
+                before,
+                var_before,
+                dt,
+                weight: st.speech,
+                after: self.stress.value(),
+            });
+        }
         out
     }
 
@@ -2040,10 +2210,26 @@ impl Analysis {
         (frame, step)
     }
 
+    /// `dt` seconds in which this speaker was not heard: a tracked stress above the speaker's
+    /// slow level moves toward it (see "Tracking" in the module docs). Gaps shorter than
+    /// [`REVERT_MIN_GAP_S`] (the steps of continuous speech) change nothing.
+    fn settle(&mut self, dt: f64) {
+        if dt.is_nan() || dt < REVERT_MIN_GAP_S {
+            return;
+        }
+        if let (Some(level), Some(x)) = (self.level, self.stress.value())
+            && x > level
+        {
+            let keep = crate::narrow((-dt / STRESS_REVERT_TAU_S).exp());
+            self.stress.revert(level, keep);
+        }
+    }
+
     /// Advances this speaker's trackers to `end_ms` without a measurement.
     fn advance_to(&mut self, end_ms: u64) {
         if let Some(last) = self.last_t_ms {
             let dt = ms_to_s(end_ms.saturating_sub(last));
+            self.settle(dt);
             self.stress.predict(dt);
             self.arousal.predict(dt);
             self.last_t_ms = Some(last.max(end_ms));
@@ -2345,6 +2531,29 @@ mod tests {
         CRY_RULE_FROM, ConstrainedHold, FlatDetector, FlatInputs, LOW_AROUSAL_REFERENCE_S,
         LowArousalKind, Reference, WindowEvidence, WindowStats, cry_rule_input, window_evidence,
     };
+
+    #[test]
+    fn stress_above_the_level_settles_while_not_heard() {
+        let shared = super::Shared::new(super::EngineConfig::default());
+        let mut sp = super::Speaker::new(0, &shared);
+        let an = &mut sp.an;
+        an.stress.update(80.0, 1.0);
+        an.level = Some(40.0);
+        // steps of continuous speech change nothing
+        an.settle(0.1);
+        assert_eq!(an.stress.value(), Some(80.0));
+        // 20 s not heard keep exp(-1) of the distance
+        an.settle(20.0);
+        let x = an.stress.value().expect("value");
+        let want = 40.0 + 40.0 * (-1.0f32).exp();
+        assert!((x - want).abs() < 1e-3, "{x}");
+        // below the level nothing moves
+        an.level = Some(70.0);
+        an.settle(20.0);
+        assert_eq!(an.stress.value(), Some(x));
+        an.settle(f64::NAN);
+        assert_eq!(an.stress.value(), Some(x));
+    }
 
     #[test]
     fn constrained_counts_only_once_sustained() {

@@ -6,6 +6,22 @@ All notable changes to magpie are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Stress settles while a speaker is not heard**: a tracked stress above the speaker's slow
+  level (exponential mean over 30 s of scored steps) moves toward it during any gap of 0.3 s or
+  more, keeping `exp(-gap / 20 s)` of the distance, so a calm turn no longer starts from the
+  level of the speaker's previous raised turn. `Kalman::revert` added.
+- **The never-calm guard raises medium only by the part not already high** (`f c (1 - high)`),
+  so restricted-speech evidence never pulls a high reading down. Together on eval2 (phone):
+  calm turns with a peak above 60 342 to 305 of 896, separation 13.4 to 14.5, turn stress error
+  21.3 to 21.0 (see docs/calibration.md).
+
+### Added
+
+- `magpie-cli calib peaks` (with `calib`): every step of every labelled turn with the rule
+  inputs, the fuzzy outcome and the tracker, from the new `engine::trace` (with `calib-trace`).
+
 ## [0.1.0-alpha.1] - 2026-12-01
 
 First pre-release. Everything below this line up to the start of the file history ships in it.
