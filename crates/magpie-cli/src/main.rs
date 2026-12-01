@@ -64,6 +64,37 @@ enum Cmd {
         #[arg(long, value_name = "SECONDS", default_value_t = eval::DEFAULT_SETTLE_S)]
         settle: f64,
     },
+    /// The second primary evaluation: the held-out eval2 calls (built by
+    /// `train/build_eval2.py`), optionally with the staged calls, and the acceptance metrics of
+    /// both (see docs/evaluation.md).
+    Eval2 {
+        /// The eval2 set: the output directory of `train/build_eval2.py` (or its `calls/`).
+        #[arg(long, value_name = "DIR")]
+        set: PathBuf,
+        /// Also run the staged calls: their label directory.
+        #[arg(long, value_name = "DIR", requires = "staged_audio")]
+        staged_labels: Option<PathBuf>,
+        /// The audio directory of the staged calls.
+        #[arg(long, value_name = "DIR", requires = "staged_labels")]
+        staged_audio: Option<PathBuf>,
+        /// Directory of decoded copies (`<name>.wav`) of encoded staged audio.
+        #[arg(long, value_name = "DIR", requires = "staged_labels")]
+        staged_wav_cache: Option<PathBuf>,
+        /// An earlier `eval2 --json` report: compare with it and print the verdict of the
+        /// acceptance rule.
+        #[arg(long, value_name = "JSON")]
+        baseline: Option<PathBuf>,
+        /// Also write every result as JSON to this file.
+        #[arg(long, value_name = "OUT_JSON")]
+        json: Option<PathBuf>,
+        /// Simulate a telephone channel first: none, narrowband, g711, agc or phone, optionally
+        /// with noise, for example `phone,noise=20,pink` (see docs/evaluation.md).
+        #[arg(long, value_name = "PROFILE", default_value = "none")]
+        phone: PhoneProfile,
+        /// Settle time of the lag-aware turn stress, seconds.
+        #[arg(long, value_name = "SECONDS", default_value_t = eval::DEFAULT_SETTLE_S)]
+        settle: f64,
+    },
     /// Calibration on clean acted data (built with the `calib` feature).
     #[cfg(feature = "calib")]
     Calib {
@@ -97,6 +128,27 @@ fn main() -> ExitCode {
             &phone,
             settle,
         ),
+        Cmd::Eval2 {
+            set,
+            staged_labels,
+            staged_audio,
+            staged_wav_cache,
+            baseline,
+            json,
+            phone,
+            settle,
+        } => {
+            let staged = staged_labels.as_deref().zip(staged_audio.as_deref());
+            run_eval2(&Eval2Args {
+                set: &set,
+                staged,
+                staged_wav_cache: staged_wav_cache.as_deref(),
+                baseline: baseline.as_deref(),
+                json: json.as_deref(),
+                phone: &phone,
+                settle,
+            })
+        }
         #[cfg(feature = "calib")]
         Cmd::Calib { cmd } => magpie_cli::calib::run(cmd),
     };
@@ -221,6 +273,97 @@ fn run_eval(
             calls,
             skipped,
             total,
+        };
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("cannot encode the results: {e}"))?;
+        std::fs::write(out, text + "\n").map_err(|e| format!("{}: {e}", out.display()))?;
+        println!("results written to {}", out.display());
+    }
+    Ok(())
+}
+
+/// The options of `eval2`.
+struct Eval2Args<'a> {
+    set: &'a Path,
+    staged: Option<(&'a Path, &'a Path)>,
+    staged_wav_cache: Option<&'a Path>,
+    baseline: Option<&'a Path>,
+    json: Option<&'a Path>,
+    phone: &'a PhoneProfile,
+    settle: f64,
+}
+
+/// Runs one set and prints its table, totals and flags; returns its report.
+fn eval2_set(name: &str, run: &eval::SetRun<'_>) -> Result<EvalReport, String> {
+    println!("== {name}");
+    println!("{}", eval::table_header_for(run.phone));
+    let (calls, skipped) = eval::evaluate_set(run, |line| println!("{line}"))?;
+    let total = eval::totals(&calls, skipped.len());
+    println!("{}", eval::total_rows(&total));
+    println!("{}", eval::flag_line(&total.flags));
+    Ok(EvalReport {
+        phone: run.phone.record(),
+        calls,
+        skipped,
+        total,
+    })
+}
+
+fn run_eval2(args: &Eval2Args<'_>) -> Result<(), String> {
+    let calls_dir = eval::eval2_calls_dir(args.set);
+    let channel = args.phone.describe();
+    let eval2 = eval2_set(
+        "eval2",
+        &eval::SetRun {
+            labels: &calls_dir,
+            audio: &calls_dir,
+            wav_cache: None,
+            phone: args.phone,
+            settle: args.settle,
+        },
+    )?;
+    let by_source = eval::by_source(&eval2.calls);
+    println!("by source:\n{}", eval::source_rows(&by_source));
+    let staged = match args.staged {
+        Some((labels, audio)) => Some(eval2_set(
+            "staged",
+            &eval::SetRun {
+                labels,
+                audio,
+                wav_cache: args.staged_wav_cache,
+                phone: args.phone,
+                settle: args.settle,
+            },
+        )?),
+        None => None,
+    };
+    let mut acceptance = Vec::new();
+    if let Some(s) = &staged {
+        acceptance.push(eval::accept_metrics("staged", &channel, &s.total));
+    }
+    acceptance.push(eval::accept_metrics("eval2", &channel, &eval2.total));
+    for m in &acceptance {
+        println!("{}", eval::accept_line(m));
+    }
+    let verdict = match args.baseline {
+        Some(path) => {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let before =
+                eval::parse_baseline(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            let v = eval::compare(&before, &acceptance);
+            println!("{}", eval::verdict_lines(&v));
+            Some(v)
+        }
+        None => None,
+    };
+    if let Some(out) = args.json {
+        let report = eval::Eval2Report {
+            eval2,
+            by_source,
+            staged,
+            acceptance,
+            verdict,
         };
         let text = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("cannot encode the results: {e}"))?;

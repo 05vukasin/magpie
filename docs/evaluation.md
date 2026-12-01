@@ -61,6 +61,132 @@ earlier results were reported on.
 On the held-out CREMA-D actors the lag-aware read gives an ordinal correlation of 0.45 and an
 AUC of 0.80 where the plain one gives 0.37 and 0.73, for the same engine.
 
+## Second primary evaluation (eval2)
+
+The staged calls (18 calls, about 70 strong turns, evaluation only) are too small to decide a
+change alone: one call can move the separation or the call-score error by more than 2 %. A
+second primary set, **eval2**, is therefore run next to them, and a change is accepted only
+when both agree ([acceptance rule](#acceptance-rule)).
+
+### Construction
+
+`train/build_eval2.py` (standard library only, deterministic) assembles calls of 60 to 120 s
+from speakers and sentences that no fit has used, all from corpora that allow commercial use
+(attribution in [calibration](calibration.md#data-and-licences)):
+
+| Source | Speakers | Calls | Audio | Turns | What it adds |
+|--------|----------|-------|-------|-------|--------------|
+| CREMA-D held-out actors (positions 2, 5, 8 of every ten) | 27 | 59 | 94 min | 1,217 | neutral, happy at low intensity, anger / fear / sadness at low, medium, high and unspecified intensity |
+| Emo-DB 2.0 held-out speakers (09, 12, 15; ambiguous items left out) | 3 | 3 | 5 min | 45 | German neutral, anger, fear, sadness |
+| BERSt test speakers (48 kHz recordings) | 9 | 18 | 28 min | 441 | the same phrase at normal effort, then shouted, recorded on smartphones |
+| Thorsten-Voice emotional, sentences not in the vocal event check | 1 | 6 | 10 min | 50 | 30 s of neutral reading, then 45 s or more angry, sleepy or whispered |
+| Total | 40 | 86 | 137 min | 1,753 | 949 calm, 514 strong and 290 other turns; 104 shouted, 9 restricted, 6 low-arousal |
+
+A speaker's clips (BERSt: whole recordings) are dealt round-robin over as many calls as it takes
+to keep each call at 120 s or less, so every call gets a share of every label. A call opens with
+the caller's neutral speech (turns marked `opening`) so the baselines warm up on the usual
+voice. A caller turn is up to three consecutive clips with the same label (0.25 s of silence
+between clips, 0.6 s between turns). The rest of the caller's turns follow a pattern:
+`escalation` (expected stress rising), `de-escalation` (falling) or `mixed` (a fixed
+pseudo-random order), one after the other per corpus; a BERSt call plays whole recordings
+(normal effort, then the shout) in a fixed pseudo-random order, and a Thorsten call is
+`neutral-<style>` with a short neutral return. Every second call, and every call with less than
+60 s of caller speech, is a two-speaker call: the call taker (`speaker 1`, role `op`) speaks
+neutral clips of the next held-out speaker of the same corpus before every caller turn, as in
+the staged calls; 59 of the 86 calls have two speakers.
+
+**Expected stress per turn** (a documented mapping, not a rating):
+
+| Label | Emotion and intensity written | Expected stress | Class in the harness |
+|-------|-------------------------------|-----------------|----------------------|
+| neutral (any corpus, BERSt normal effort) | neutral, normal | 15 | calm |
+| happy at low intensity (CREMA-D), joy at normal effort (BERSt) | happy / joy, low | 20 | calm |
+| anger, fear, sadness at low intensity | low | 45 | other |
+| the same at medium intensity | medium | 60 | other |
+| the same at high intensity | strong | 75 | strong |
+| the same at unspecified intensity (CREMA-D other sentences, Emo-DB, Thorsten angry) | normal | 60 | strong |
+| BERSt prompted anger, fear or sadness at normal effort | low | 45 | other |
+| shouted (BERSt `shout`), any prompted affect | the affect when it is anger, fear or sadness, else `shout`; strong; `shout: true` | 80 | strong (other for a non-distress affect) |
+| screamed (no source labels screams yet) | `scream`, peak, `scream: true` | 90 | as shouted |
+| sleepy (Thorsten) | sleepy, `low_arousal: true` | 15 | other |
+| whispered (Thorsten) | whisper, `restricted: true` | 45 | other |
+
+Happy and joy at higher intensity, disgust, surprise and boredom are not used. The class column
+is what the existing harness rules make of the label (calm: calm, neutral, happy, joy; strong:
+anger, fear, sadness at strong or normal intensity); the call taker's neutral turns are calm
+turns, as in the staged calls. The labels use the same schema as the staged calls, plus two
+optional flags (`restricted`, `low_arousal`) and provenance fields the harness ignores
+(`level`, `clips`, `opening`, `affect`, and per call `corpus`, `pattern`, `speakers`). The
+output directory holds `calls/<name>.wav` (16-bit mono at the corpus' own rate; the WAV reader
+resamples) and `calls/<name>.json`, plus `set.json` with the mapping, every call's duration,
+turns and SHA-256 checksums, and the totals, so a rebuilt set can be checked byte for byte.
+
+### Running it
+
+```sh
+python3 -I train/build_eval2.py <data root> <eval2 dir>
+magpie-cli eval2 --set <eval2 dir> --phone phone \
+    --staged-labels LABELS --staged-audio AUDIO --json after.json [--baseline before.json]
+```
+
+It prints, for eval2 and then for the staged calls, the usual table with its `TOTAL` and
+`TOTAL lag-aware` lines and a `TOTAL flags` line; for eval2 also one line per source (calls,
+turns, separation plain and lag-aware, strong turns read as calm, call-score error, band hits
+and the flags); then one `ACCEPT` line per set with the metrics the loop compares:
+
+```text
+ACCEPT staged sep ... (lag ...)  MAE ...  bands h/n  strong<30 k/n (lag k)  restricted h/n (read calm k)  low-arousal h/n  calm flagged r+l/n
+ACCEPT eval2  ...
+```
+
+With `--baseline` (the `--json` report of the run before the change) it adds every compared
+metric before and after and a `VERDICT accepted` or `VERDICT rejected: <reasons>` line; the
+JSON report holds the same (`acceptance`, `verdict`), plus every call and the totals per source.
+
+**Restricted and low arousal.** A turn labelled `restricted` is a hit when the engine marks at
+least one of its frames as possibly restricted speech; it is also counted when its plain turn
+stress is below 30 (read as calm, which the never-calm rule should prevent). A turn labelled
+`low_arousal` is a hit when at least one of its frames carries low-arousal evidence above 0.5.
+Calm turns flagged either way are counted as false flags (`calm flagged`). Frames are those of
+the turn's speaker ending inside `(start, end + 0.2 s]`, as for the turn stress.
+
+### Acceptance rule
+
+A change is accepted when **both evals agree**: on the staged calls and on eval2, with the same
+channel (`--phone phone` is the reference) and the same calls,
+
+- the separation (strong minus calm, plain turn stress) does not fall by more than 2 % of its
+  earlier value;
+- the call-score mean absolute error does not rise by more than 2 % of its earlier value;
+- the number of strong (distressed) turns read as calm does not go up.
+
+Speed and memory keep their own 2 % rule. The lag-aware separation, band hits and the
+restricted and low-arousal hits are reported next to these and should be read, but do not
+decide by themselves. `magpie-cli eval2 --baseline` applies the rule (`eval::compare`).
+
+### Limits
+
+- **Acted speech.** Every turn is acted studio or home speech, louder, cleaner and more
+  stereotyped than a real caller; acted intensity and a prompted affect are not distress. BERSt
+  and Thorsten styles are the speaker's intention and were not validated by listeners.
+- **Synthetic call structure.** Calls are clips joined with digital silence: no conversation,
+  no overlap or interruptions, no line noise between turns unless `--phone` adds it, call-taker
+  turns are another acted speaker's neutral sentences (reused within a call), and emotions
+  change every few seconds far more often than in a real call.
+- **The expected stress is a mapping**, not a human rating, so the call-score error measures
+  agreement with that mapping. Its values differ from the staged calls' own labels.
+- **Balance.** CREMA-D holds 69 % of the audio; read the per-source lines before trusting a
+  total. Emo-DB has three calls. Restricted (9 turns) and low-arousal (6 turns) come from one
+  speaker only, and Thorsten's audio is loudness-normalised, which hides the level drop of a
+  real whisper. No source has labelled screams (90 is unused).
+- **Not unseen by decisions.** The CREMA-D held-out actors were already used to accept
+  calibration changes ([calibration](calibration.md#method)); the Emo-DB, BERSt test and the
+  Thorsten sentences used here were not.
+- **BERSt.** Each recording has its own phone position (in a pocket, metres away), so the level
+  jumps between recordings of one call for reasons other than stress; its shout label is
+  binary, so the raised-voice middle chunk counts as normal effort; 44.1 kHz recordings are
+  left out (a call keeps one sample rate).
+
 ## Phone-channel evaluation
 
 Every evaluation can also be run as if the audio had come over a phone line. `--phone <profile>`
