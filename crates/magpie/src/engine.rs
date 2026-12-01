@@ -77,7 +77,8 @@
 //! | `voicing` | voiced frames over speech frames (last second) |
 //! | `hnr_dev_db` | CPPS deviation |
 //! | `speech_mod` | envelope modulation |
-//! | `cry`, `scream`, `shout` | event scores |
+//! | `cry` | crying score once it is close to the event (above 0.45, 1.8 s of the 2 s entry time), else 0: shorter sub-threshold evidence raises no stress |
+//! | `scream`, `shout` | event scores |
 //!
 //! Rules run once the speaker's f0 baseline has its cold start (1 s of voiced speech, see
 //! below) and at least a quarter of the step is speech. The fuzzy band comes from
@@ -535,6 +536,18 @@ const INPUT_SD: deviation::Inputs = deviation::Inputs {
     scream: None,
     shout: None,
 };
+
+/// Crying score from which the crying rule reads it (0 below). Before the event the score
+/// grows with the time the crying evidence has held (0.5 at the 2 s entry time), so 0.45 is
+/// 1.8 s of it: shorter, sub-threshold evidence raised the stress of calm callers. Fitted on
+/// the staged calls (0.5 cost the crying calls their onset evidence, 0.4 kept a calm call
+/// high); see docs/calibration.md.
+const CRY_RULE_FROM: f32 = 0.45;
+
+/// The crying rule input: the crying score from [`CRY_RULE_FROM`], 0 below.
+fn cry_rule_input(score: f32) -> f32 {
+    if score > CRY_RULE_FROM { score } else { 0.0 }
+}
 
 /// `a / b` as a share (0 when `b` is 0).
 #[allow(clippy::cast_precision_loss)] // frame counts are far below 2^24, exact in f32
@@ -1841,7 +1854,7 @@ impl Analysis {
             voicing: Some(st.voicing_speech),
             hnr_dev_db: cues.cpps_dev_db,
             speech_mod: st.speech_mod,
-            cry: Some(ev.cry),
+            cry: Some(cry_rule_input(ev.cry)),
             scream: Some(ev.scream),
             shout: Some(ev.shout),
         };
@@ -2253,9 +2266,18 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::{
-        FlatDetector, FlatInputs, LOW_AROUSAL_REFERENCE_S, LowArousalKind, Reference,
-        WindowEvidence, WindowStats, window_evidence,
+        CRY_RULE_FROM, FlatDetector, FlatInputs, LOW_AROUSAL_REFERENCE_S, LowArousalKind,
+        Reference, WindowEvidence, WindowStats, cry_rule_input, window_evidence,
     };
+
+    #[test]
+    fn crying_rule_reads_only_evidence_close_to_the_event() {
+        // Before the event the crying score grows with the held evidence, up to 0.5.
+        assert!(cry_rule_input(0.3).abs() < f32::EPSILON);
+        assert!(cry_rule_input(CRY_RULE_FROM).abs() < f32::EPSILON);
+        assert!((cry_rule_input(0.48) - 0.48).abs() < f32::EPSILON);
+        assert!((cry_rule_input(0.8) - 0.8).abs() < f32::EPSILON);
+    }
 
     /// 100 ms steps.
     const HOP: f64 = 0.1;

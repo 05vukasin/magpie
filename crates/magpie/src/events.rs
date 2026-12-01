@@ -36,6 +36,23 @@
 //! [`EventConfig::restricted_cold_cap`], so it needs about 2.7 s of 3 s to pass 0.5 and never
 //! goes above about 0.63. Pause frames never count: silence is not restricted speech.
 //!
+//! **Whisper cue** (fuzzy OR with the frame membership above): phone AGC or loudness
+//! normalisation removes the quiet cue, and whispered frames often keep a voicing probability
+//! of 0.3 to 0.6 and a spectrum that is not flat, so the cues above miss level whisper. After
+//! Carlin et al. (2006: energy ratio above 2.5 kHz over below 1 kHz, plus the periodicity of
+//! the LPC residual), on every frame that looks like speech, voiced or not:
+//! `min(aperiodic, bright)` with aperiodic the drop of the frame's CPPS
+//! ([`EventInput::cpps_all`], a periodicity measure of the spectrally whitened signal, like the
+//! LPC residual) under the speaker's running CPPS of voiced frames, from
+//! [`EventConfig::whisper_cpps_drop_lo_db`] (2 dB) to [`EventConfig::whisper_cpps_drop_hi_db`]
+//! (4 dB), and bright the rise of the energy ratio ([`EventInput::er`], 2.5 to 3.4 kHz over
+//! 0.3 to 1 kHz) over the speaker's running ratio, from
+//! [`EventConfig::whisper_er_rise_lo_db`] (5 dB) to [`EventConfig::whisper_er_rise_hi_db`]
+//! (15 dB). Both references need 1 s of voiced frames; before that the cue is 0 (on cold-start
+//! clips its absolute form found whisper no better than it found speech and breathing). An
+//! unvoiced consonant is aperiodic and bright too: only the 2 s in 3 s persistence separates
+//! them. Breathy voice keeps most of its periodicity.
+//!
 //! # Screaming (first, conservative version)
 //!
 //! Per frame: very high pitch on this frame's own f0: more than +12 st over the baseline
@@ -163,7 +180,7 @@ const SOB_ATTACK_MS: f32 = 100.0;
 /// Laughing and crying scores inside an event never go below this.
 const EVENT_FLOOR: f32 = 0.55;
 /// Number of entries of [`EventDetector::last_reasons`].
-pub const REASONS: usize = 28;
+pub const REASONS: usize = 31;
 /// Names of the entries of [`EventDetector::last_reasons`], in order.
 pub const REASON_NAMES: [&str; REASONS] = [
     "shout.pitch",
@@ -194,6 +211,9 @@ pub const REASON_NAMES: [&str; REASONS] = [
     "cry.shout_like",
     "cry.frame",
     "cry.window",
+    "restricted.aperiodic",
+    "restricted.bright",
+    "restricted.whisper",
 ];
 /// Index of `scream.rough` in [`REASON_NAMES`].
 const R_SCREAM_ROUGH: usize = 13;
@@ -201,6 +221,8 @@ const R_SCREAM_ROUGH: usize = 13;
 const R_LAUGH: usize = 14;
 /// Index of `cry.sob`; the other crying entries follow in order.
 const R_CRY: usize = 20;
+/// Index of `restricted.aperiodic`; `restricted.bright` and `restricted.whisper` follow.
+const R_WHISPER: usize = 28;
 
 /// Per-frame event scores for one speaker, 0 to 1, after persistence and hysteresis.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -244,10 +266,14 @@ pub struct EventInput {
     pub f0_st: Option<f32>,
     /// Share of energy above 2 kHz.
     pub hf_ratio: f32,
+    /// Energy ratio 2.5 to 3.4 kHz over 0.3 to 1 kHz, dB.
+    pub er: f32,
     /// Spectral flatness.
     pub flatness: f32,
     /// The frame has a CPPS value.
     pub has_cpps: bool,
+    /// CPPS of the frame, voiced or not, dB.
+    pub cpps_all: f32,
     /// The speaker's f0 baseline is warm.
     pub warm: bool,
     /// Level minus the baseline median, dB.
@@ -282,8 +308,10 @@ impl EventInput {
             voicing_p: frame.voicing_p,
             f0_st: frame.f0_st,
             hf_ratio: frame.hf_ratio,
+            er: frame.er,
             flatness: frame.flatness,
             has_cpps: frame.cpps.is_some(),
+            cpps_all: frame.cpps_all,
             warm,
             level: baseline.db.diff(frame.db),
             cpps_z: frame.cpps.and_then(|c| baseline.cpps.z(c)),
@@ -372,6 +400,17 @@ pub struct EventConfig {
     pub restricted_flat_hi: f32,
     /// Restricted: largest frame membership before the baseline is warm.
     pub restricted_cold_cap: f32,
+    /// Whisper cue: drop of the frame's CPPS ([`EventInput::cpps_all`]) under the speaker's
+    /// running CPPS of voiced frames where the aperiodic membership leaves 0, dB.
+    pub whisper_cpps_drop_lo_db: f32,
+    /// Whisper cue: CPPS drop where the aperiodic membership reaches 1, dB.
+    pub whisper_cpps_drop_hi_db: f32,
+    /// Whisper cue: rise of the energy ratio ([`EventInput::er`]) over the speaker's running
+    /// energy ratio of voiced frames where the bright membership leaves 0, dB. Not finite:
+    /// no whisper cue.
+    pub whisper_er_rise_lo_db: f32,
+    /// Whisper cue: energy ratio rise where the bright membership reaches 1, dB.
+    pub whisper_er_rise_hi_db: f32,
     /// Scream: f0 rise over the baseline median where the membership leaves 0.
     pub scream_rel_lo_st: f32,
     /// Scream: f0 rise where the membership reaches 1.
@@ -502,6 +541,10 @@ impl EventConfig {
         restricted_flat_lo: 0.2,
         restricted_flat_hi: 0.35,
         restricted_cold_cap: 0.75,
+        whisper_cpps_drop_lo_db: 2.0,
+        whisper_cpps_drop_hi_db: 4.0,
+        whisper_er_rise_lo_db: 5.0,
+        whisper_er_rise_hi_db: 15.0,
         scream_rel_lo_st: 10.0,
         scream_rel_hi_st: 14.0,
         scream_abs_lo_st: 24.0,
@@ -883,6 +926,11 @@ pub struct EventDetector {
     flat_mean: RunningMean,
     /// Running roughness of voiced, event-free frames (with modulation features only).
     rough_mean: RunningMean,
+    /// Running CPPS ([`EventInput::cpps_all`]) of voiced frames: the speaker's usual
+    /// periodicity, the reference of the whisper cue.
+    cpps_mean: RunningMean,
+    /// Running energy ratio ([`EventInput::er`]) of voiced frames.
+    er_mean: RunningMean,
     /// f0 rise over the baseline median, running mean over voiced frames.
     f0_rise: RunningMean,
     /// f0 rise over the crying reference ([`EventConfig::cry_prior_st`]), running mean.
@@ -937,6 +985,8 @@ impl EventDetector {
             hf_mean: RunningMean::default(),
             flat_mean: RunningMean::default(),
             rough_mean: RunningMean::default(),
+            cpps_mean: RunningMean::default(),
+            er_mean: RunningMean::default(),
             f0_rise: RunningMean::default(),
             cry_f0_rise: RunningMean::default(),
             cry_f0_abs: RunningMean::default(),
@@ -1000,6 +1050,10 @@ impl EventDetector {
         let laugh_core = self.laugh_frame(modf);
         let cry_core = self.cry_frame(x);
 
+        if x.voiced {
+            self.cpps_mean.push(x.cpps_all, self.mean_k);
+            self.er_mean.push(x.er, self.mean_k);
+        }
         if x.voiced && shout_core < QUIET_CORE && scream_core < QUIET_CORE {
             self.hf_mean.push(x.hf_ratio, self.mean_k);
             self.flat_mean.push(x.flatness, self.mean_k);
@@ -1090,10 +1144,37 @@ impl EventDetector {
                 w = unvoiced.min(flat).min(cfg.restricted_cold_cap);
             }
         }
+        let whisper = self.whisper_frame(f, speech_like);
+        w = w.max(whisper);
         self.reasons[5].1 = unvoiced;
         self.reasons[6].1 = flat;
         self.reasons[7].1 = quiet;
         self.reasons[8].1 = w;
+        w
+    }
+
+    /// Whisper cue of one frame (Carlin et al. 2006; research/whispering.md), relative to the
+    /// speaker's running means over voiced frames, 0 until they hold
+    /// [`SPECTRUM_MEAN_READY`] frames: `min(aperiodic, bright)` with aperiodic the drop of the
+    /// frame's CPPS under the running CPPS (no glottal periodicity, even where the pitch
+    /// tracker reports a weak f0) and bright the rise of the energy ratio (2.5 to 3.4 kHz over
+    /// 0.3 to 1 kHz) over the running ratio. Voiced and unvoiced frames both count.
+    fn whisper_frame(&mut self, f: &EventInput, speech_like: bool) -> f32 {
+        let cfg = self.cfg;
+        let mut aperiodic = 0.0f32;
+        let mut bright = 0.0f32;
+        if speech_like && cfg.whisper_er_rise_lo_db.is_finite() {
+            if let Some(d) = self.cpps_mean.rise(f.cpps_all) {
+                aperiodic = ramp_up(-d, cfg.whisper_cpps_drop_lo_db, cfg.whisper_cpps_drop_hi_db);
+            }
+            if let Some(d) = self.er_mean.rise(f.er) {
+                bright = ramp_up(d, cfg.whisper_er_rise_lo_db, cfg.whisper_er_rise_hi_db);
+            }
+        }
+        let w = aperiodic.min(bright);
+        self.reasons[R_WHISPER].1 = aperiodic;
+        self.reasons[R_WHISPER + 1].1 = bright;
+        self.reasons[R_WHISPER + 2].1 = w;
         w
     }
 
