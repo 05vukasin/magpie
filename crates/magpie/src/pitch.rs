@@ -17,7 +17,10 @@
 //! the period, which is what YIN measures. What the missing fundamental does cause is octave
 //! errors, mostly doubling: when the odd harmonics are weak (a first formant on the second
 //! harmonic, say), the signal looks nearly periodic at half the period, and the first YIN dip
-//! is there. The octave checks below correct them.
+//! is there. With a first formant near the third harmonic of a low voice (a 120 Hz voice, the
+//! formant near 360 Hz) the frame looks nearly periodic at a third of the period and YIN reads
+//! three times the f0. The octave and third checks below correct them, and a speaker check
+//! folds down short readings far above the speaker's usual f0.
 //!
 //! The difference function is computed four lags at a time and only as far as the search
 //! needs: on a voiced frame the first dip below the threshold ends it (about a third of the
@@ -25,8 +28,9 @@
 //!
 //! # Octave checks
 //!
-//! On a voiced frame, after YIN picked the lag `tau`, two cheap checks (engineering defaults,
-//! not fitted to data; see [`OctaveConfig`]) may move f0 by one octave. They never change the
+//! On a voiced frame, after YIN picked the lag `tau`, cheap checks (engineering defaults; the
+//! octave ones not fitted to data, the third and speaker thresholds chosen on the phone-channel
+//! evaluation sets; see [`OctaveConfig`]) may move f0 by an octave or to a third. They never change the
 //! voicing decision, the voicing probability or the aperiodicity, which stay those of the YIN
 //! pick, and they only move f0 to a value inside the f0 range.
 //!
@@ -52,18 +56,46 @@
 //!    `cmnd` near `tau / 2` is below 0.5 (on a frame whose period is `tau` it is about 1 or
 //!    more), so most frames skip it.
 //!
+//! 3. Third down (`3 tau`, a third of the f0): with [`OctaveConfig::third`], measured next to
+//!    `2 tau` and taken under the same ratio with a smaller margin (`nd(3 tau) <= 0.5 nd(tau)`
+//!    and `nd(tau) - nd(3 tau) >= 0.01`): a frame that only looks periodic at a third of the
+//!    period is already explained well at `tau` (`nd` near 0.02 on the phone band), so the
+//!    octave margin would never let it move. When both `2 tau` and `3 tau` qualify, the one
+//!    with the smaller `nd` is taken. A true high voice is periodic at `3 tau` too, but not
+//!    better than at `tau`, so it stays.
+//! 4. Third up (`tau / 3`): after the octave-up check fails, taken when `nd(tau / 3) <= nd(tau)`
+//!    (no margin) under the same YIN gate.
+//!
 //! Then a continuity term, per stream: the median of the f0 of the last five voiced frames
 //! (after the octave checks, before this term; forgotten after ten unvoiced frames in a row).
 //! When the frame's f0 is 1.6 to 2.5 times that median (or 0.4 to 0.625 times it) and the lag
 //! of the other octave is supported about as well (`nd` at most 0.1 above), the other octave
 //! is reported instead. One- to three-frame octave jumps are therefore suppressed, while a jump
 //! that lasts is followed from its fourth frame (a 30 ms delay at a 10 ms hop), as soon as it
-//! holds the majority of the median. A jump back to the median's octave is never delayed.
+//! holds the majority of the median. A jump back to the median's octave is never delayed. With
+//! [`OctaveConfig::third`] the same holds for ratios of 2.6 to 3.5 (and their inverses), with
+//! `3 lag` (or `lag / 3`) as the other candidate.
 //!
-//! Extra cost on a voiced frame: the low-pass of the frame, two blocks of four lags of the
-//! difference function (three when the octave-up check runs, one below 120 Hz) and a few sums,
-//! about 6 000 to 8 000 multiply-adds against about 47 000 for the YIN search at 180 Hz.
-//! Unvoiced frames cost nothing more. Nothing is allocated per frame.
+//! Last, the speaker check ([`OctaveConfig::speaker`]): the tracker keeps the f0 of the last
+//! [`SPEAKER_FRAMES`] voiced frames of its stream (after the octave checks; one-semitone bins,
+//! about 2.5 s of voicing; a stream is one speaker in the engine) and their median, used once
+//! [`SPEAKER_MIN_FRAMES`] frames are in. A frame reported [`SPEAKER_JUMP_ST`] (16) semitones or
+//! more above that median is folded down to `2 lag` or `3 lag` (the one whose f0 lands nearer
+//! the median) when that lag's `nd` is at most [`SPEAKER_MARGIN`] (0.3) above the frame's. On
+//! phone-band speech the harmonic errors that pass the checks above sit 15 to 20 semitones over
+//! the speaker's median in runs of one to four frames, and their true period is often a little
+//! worse supported than the wrong one (creak, phrase ends), hence the wide margin. A rise that
+//! lasts is followed: from the [`SPEAKER_FOLLOW_FRAMES`]-th (10) voiced frame in a row above the
+//! threshold the frames are reported as they are, so a real scream or a raised voice is delayed
+//! by about 100 ms (plus the continuity term), never hidden. The median is fed with the values
+//! before this check, so a voice that stays high moves it.
+//!
+//! Extra cost on a voiced frame: the low-pass of the frame, one to three blocks of four lags of
+//! the difference function (the longer lags only when `nd(tau)` is large enough for a move
+//! down, one more when an up check or the speaker check runs) and a few sums, about 6 000 to
+//! 10 000 multiply-adds against about 47 000 for the YIN search at 180 Hz, plus a histogram
+//! update and scan of about a hundred bins for the speaker median. Unvoiced frames cost nothing
+//! more. Nothing is allocated per frame.
 //!
 //! # Voicing
 //!
@@ -127,6 +159,30 @@ pub const CONTINUITY_FRAMES: usize = 5;
 pub const CONTINUITY_MIN_FRAMES: usize = 3;
 /// Continuity: unvoiced frames in a row after which the recent f0 values are forgotten.
 pub const CONTINUITY_RESET_FRAMES: u32 = 10;
+/// Continuity: ratios to the recent median that count as a jump to the third harmonic,
+/// `lo..=hi` (and their inverses for a jump down).
+pub const THIRD_JUMP_RATIO: (f32, f32) = (2.6, 3.5);
+/// Third check down (`3 tau`): smallest gain `nd(tau) - nd(3 tau)` (the ratio is
+/// [`OCTAVE_DOWN_RATIO`]).
+pub const THIRD_DOWN_MARGIN: f32 = 0.01;
+/// Third check up (`tau / 3`): largest excess `nd(tau / 3) - nd(tau)`.
+pub const THIRD_UP_MARGIN: f32 = 0.0;
+/// Speaker check: semitones over the speaker's median f0 from which a frame is suspect.
+pub const SPEAKER_JUMP_ST: f32 = 16.0;
+/// Speaker check: the sub-multiple is reported when its `nd` is at most this above the frame's
+/// (negative: it must explain the frame better by at least that much).
+pub const SPEAKER_MARGIN: f32 = 0.3;
+/// Speaker check: voiced frames in a row over the jump after which a high f0 is followed (a
+/// real rise that lasts).
+pub const SPEAKER_FOLLOW_FRAMES: u32 = 10;
+/// Speaker check: voiced frames in the speaker's median (a ring, about 2.5 s of voicing).
+pub const SPEAKER_FRAMES: usize = 256;
+/// Speaker check: voiced frames needed before the speaker's median is used.
+pub const SPEAKER_MIN_FRAMES: usize = 150;
+/// Speaker check: lowest semitone (re 100 Hz) of the histogram of the speaker's f0.
+const SPEAKER_ST_LO: i32 = -36;
+/// Speaker check: bins (one semitone each) of the histogram of the speaker's f0.
+const SPEAKER_BINS: usize = 108;
 
 /// f0 in semitones re 100 Hz.
 pub fn hz_to_st(hz: f32) -> f32 {
@@ -176,6 +232,10 @@ impl Default for PitchConfig {
 /// Settings of the octave checks and of the continuity term (see the module docs);
 /// [`OctaveConfig::default`] holds the module constants, [`OctaveConfig::OFF`] gives plain YIN.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent switches of the checks, each documented"
+)]
 pub struct OctaveConfig {
     /// Run the octave down and up checks.
     pub check: bool,
@@ -191,6 +251,21 @@ pub struct OctaveConfig {
     pub up_gate: f32,
     /// See [`OCTAVE_HOLD_MARGIN`].
     pub hold_margin: f32,
+    /// Also check the third harmonic and sub-harmonic (`3 tau`, `tau / 3`) in the octave checks
+    /// and in the continuity term.
+    pub third: bool,
+    /// See [`THIRD_DOWN_MARGIN`].
+    pub third_down_margin: f32,
+    /// See [`THIRD_UP_MARGIN`].
+    pub third_up_margin: f32,
+    /// Run the speaker check (a frame far above the speaker's median f0 folded down).
+    pub speaker: bool,
+    /// See [`SPEAKER_JUMP_ST`].
+    pub speaker_jump_st: f32,
+    /// See [`SPEAKER_MARGIN`].
+    pub speaker_margin: f32,
+    /// See [`SPEAKER_FOLLOW_FRAMES`].
+    pub speaker_follow_frames: u32,
 }
 
 impl OctaveConfig {
@@ -203,12 +278,28 @@ impl OctaveConfig {
         up_margin: OCTAVE_UP_MARGIN,
         up_gate: OCTAVE_UP_GATE,
         hold_margin: OCTAVE_HOLD_MARGIN,
+        third: true,
+        third_down_margin: THIRD_DOWN_MARGIN,
+        third_up_margin: THIRD_UP_MARGIN,
+        speaker: true,
+        speaker_jump_st: SPEAKER_JUMP_ST,
+        speaker_margin: SPEAKER_MARGIN,
+        speaker_follow_frames: SPEAKER_FOLLOW_FRAMES,
+    };
+
+    /// The octave checks of the earlier releases: octave (`2 tau`, `tau / 2`) only, no speaker
+    /// check.
+    pub const OCTAVE_ONLY: OctaveConfig = OctaveConfig {
+        third: false,
+        speaker: false,
+        ..Self::DEFAULT
     };
 
     /// No octave check and no continuity: the YIN pick as it is.
     pub const OFF: OctaveConfig = OctaveConfig {
         check: false,
         continuity: false,
+        speaker: false,
         ..Self::DEFAULT
     };
 }
@@ -516,6 +607,80 @@ impl Support<'_> {
     }
 }
 
+/// The smallest YIN `cmnd` at the three lags nearest `lag` (only lags below the chosen one are
+/// read, which the search has always computed for this frame).
+fn cmnd_near(cmnd: &[f32], lag: f32) -> f32 {
+    let mid = lag.round() as usize;
+    cmnd.get(mid.saturating_sub(1)..=mid + 1)
+        .map_or(1.0, |w| w.iter().copied().fold(f32::INFINITY, f32::min))
+}
+
+/// The octave and third checks on a frame whose YIN lag is `tau` with support `at_tau`: the
+/// (lag, support) to move to, or `None` to keep `tau`.
+fn octave_checks(
+    support: &Support<'_>,
+    cmnd: &[f32],
+    cfg: &OctaveConfig,
+    tau: f32,
+    at_tau: f32,
+) -> Option<(f32, f32)> {
+    // a move down needs nd(tau) - nd(longer lag) >= margin with nd >= 0, so nd(tau) >= margin:
+    // below that the longer lag is not even measured (the result is the same)
+    let down = |mult: f32, margin: f32| {
+        if at_tau < margin {
+            return None;
+        }
+        support
+            .near(mult * tau)
+            .filter(|&(_, at)| at <= cfg.down_ratio * at_tau && at_tau - at >= margin)
+    };
+    let double = down(2.0, cfg.down_margin);
+    let triple = if cfg.third {
+        down(3.0, cfg.third_down_margin)
+    } else {
+        None
+    };
+    let best = match (double, triple) {
+        (Some(d), Some(t)) => Some(if t.1 < d.1 { t } else { d }),
+        (d, t) => d.or(t),
+    };
+    if best.is_some() {
+        return best;
+    }
+    if cmnd_near(cmnd, 0.5 * tau) < cfg.up_gate
+        && let Some((at, at_half)) = support.near(0.5 * tau)
+        && at_half <= at_tau + cfg.up_margin
+    {
+        return Some((at, at_half));
+    }
+    if cfg.third
+        && cmnd_near(cmnd, tau / 3.0) < cfg.up_gate
+        && let Some((at, at_third)) = support.near(tau / 3.0)
+        && at_third <= at_tau + cfg.third_up_margin
+    {
+        return Some((at, at_third));
+    }
+    None
+}
+
+/// The other lag of the continuity term for a frame at `ratio` times the recent median: an
+/// octave (or, with `third`, a third) away, or `None` when the ratio is no such jump.
+fn continuity_candidate(ratio: f32, lag: f32, third: bool) -> Option<f32> {
+    let (jump_lo, jump_hi) = OCTAVE_JUMP_RATIO;
+    let (third_lo, third_hi) = THIRD_JUMP_RATIO;
+    if (jump_lo..=jump_hi).contains(&ratio) {
+        Some(2.0 * lag)
+    } else if (1.0 / jump_hi..=1.0 / jump_lo).contains(&ratio) {
+        Some(0.5 * lag)
+    } else if third && (third_lo..=third_hi).contains(&ratio) {
+        Some(3.0 * lag)
+    } else if third && (1.0 / third_hi..=1.0 / third_lo).contains(&ratio) {
+        Some(lag / 3.0)
+    } else {
+        None
+    }
+}
+
 /// Streaming YIN pitch tracker with octave checks, a continuity term and a jitter
 /// accumulator. One per stream (the continuity term keeps the recent f0 values). Allocates
 /// only in [`Pitch::new`] (two scratch vectors of `max_tau + 1` floats and one of
@@ -541,6 +706,14 @@ pub struct Pitch {
     recent_len: usize,
     recent_next: usize,
     unvoiced_run: u32,
+    /// The speaker's f0 (after the octave checks, before the continuity terms): semitone bins of
+    /// the last voiced frames (ring) and their histogram.
+    speaker_ring: [u8; SPEAKER_FRAMES],
+    speaker_hist: [u16; SPEAKER_BINS],
+    speaker_len: usize,
+    speaker_next: usize,
+    /// Voiced frames in a row whose f0 was over the speaker's median by the jump.
+    high_run: u32,
 }
 
 impl Pitch {
@@ -564,6 +737,13 @@ impl Pitch {
             up_margin: pick(octave.up_margin, OCTAVE_UP_MARGIN),
             up_gate: pick(octave.up_gate, OCTAVE_UP_GATE),
             hold_margin: pick(octave.hold_margin, OCTAVE_HOLD_MARGIN),
+            third: octave.third,
+            third_down_margin: pick(octave.third_down_margin, THIRD_DOWN_MARGIN),
+            third_up_margin: pick(octave.third_up_margin, THIRD_UP_MARGIN),
+            speaker: octave.speaker,
+            speaker_jump_st: pick(octave.speaker_jump_st, SPEAKER_JUMP_ST),
+            speaker_margin: pick(octave.speaker_margin, SPEAKER_MARGIN),
+            speaker_follow_frames: octave.speaker_follow_frames,
         };
         let fmin = pick(cfg.fmin_hz, FMIN_HZ).clamp(20.0, 2000.0);
         let fmax = pick(cfg.fmax_hz, FMAX_HZ).clamp(fmin * 1.5, 4000.0);
@@ -588,6 +768,11 @@ impl Pitch {
             recent_len: 0,
             recent_next: 0,
             unvoiced_run: 0,
+            speaker_ring: [0; SPEAKER_FRAMES],
+            speaker_hist: [0; SPEAKER_BINS],
+            speaker_len: 0,
+            speaker_next: 0,
+            high_run: 0,
         }
     }
 
@@ -612,6 +797,7 @@ impl Pitch {
             self.unvoiced_run = self.unvoiced_run.saturating_add(1);
             if self.unvoiced_run >= CONTINUITY_RESET_FRAMES {
                 self.recent_len = 0;
+                self.high_run = 0;
             }
         }
         self.jitter.push(
@@ -662,7 +848,7 @@ impl Pitch {
     fn fix_octave(&mut self, frame: &[f32], tau: f32) -> f32 {
         let sr = SAMPLE_RATE as f32;
         let cfg = self.octave;
-        if !cfg.check && !cfg.continuity {
+        if !cfg.check && !cfg.continuity && !cfg.speaker {
             return sr / tau;
         }
         let Some(src) = frame.get(..self.low.len() + LP_TAPS - 1) else {
@@ -688,53 +874,53 @@ impl Pitch {
         let (mut lag, mut nd) = (tau, at_tau);
         // the YIN f0 is returned bit for bit unless an octave was moved
         let mut moved = false;
-        if cfg.check {
-            if let Some((at, at_double)) = support.near(2.0 * tau)
-                && at_double <= cfg.down_ratio * at_tau
-                && at_tau - at_double >= cfg.down_margin
-            {
-                (lag, nd, moved) = (at, at_double, true);
-            } else if self.cmnd_near(0.5 * tau) < cfg.up_gate
-                && let Some((at, at_half)) = support.near(0.5 * tau)
-                && at_half <= at_tau + cfg.up_margin
-            {
-                (lag, nd, moved) = (at, at_half, true);
-            }
+        if cfg.check
+            && let Some((at, at_moved)) = octave_checks(&support, &self.cmnd, &cfg, tau, at_tau)
+        {
+            (lag, nd, moved) = (at, at_moved, true);
         }
         let raw = sr / lag;
-        if cfg.continuity {
-            if let Some(median) = self.recent_median() {
-                let (jump_lo, jump_hi) = OCTAVE_JUMP_RATIO;
-                let ratio = raw / median;
-                let other = if (jump_lo..=jump_hi).contains(&ratio) {
-                    Some(2.0 * lag)
-                } else if (1.0 / jump_hi..=1.0 / jump_lo).contains(&ratio) {
-                    Some(0.5 * lag)
+        if cfg.continuity
+            && let Some(median) = self.recent_median()
+            && let Some((at, at_other)) =
+                continuity_candidate(raw / median, lag, cfg.third).and_then(|c| support.near(c))
+            && at_other <= nd + cfg.hold_margin
+        {
+            (lag, nd, moved) = (at, at_other, true);
+        }
+        if cfg.speaker
+            && let Some(median_st) = self.speaker_median_st()
+        {
+            let over = hz_to_st(sr / lag) - median_st;
+            if over < cfg.speaker_jump_st {
+                self.high_run = 0;
+            } else {
+                self.high_run = self.high_run.saturating_add(1);
+                // the sub-multiple that lands nearest the speaker's median
+                let mult = if (over - 12.0).abs() <= (over - 19.02).abs() {
+                    2.0
                 } else {
-                    None
+                    3.0
                 };
-                if let Some((at, at_other)) = other.and_then(|cand| support.near(cand))
-                    && at_other <= nd + cfg.hold_margin
+                if self.high_run <= cfg.speaker_follow_frames
+                    && let Some((at, at_sub)) = support.near(mult * lag)
+                    && at_sub <= nd + cfg.speaker_margin
                 {
                     (lag, moved) = (at, true);
                 }
             }
+        }
+        if cfg.continuity {
             self.remember(raw);
+        }
+        if cfg.speaker {
+            self.remember_speaker(raw);
         }
         if moved {
             sr / lag.clamp(range.0, range.1)
         } else {
             sr / tau
         }
-    }
-
-    /// The smallest YIN `cmnd` at the three lags nearest `lag` (only lags below the chosen
-    /// one are read, which the search has always computed for this frame).
-    fn cmnd_near(&self, lag: f32) -> f32 {
-        let mid = lag.round() as usize;
-        self.cmnd
-            .get(mid.saturating_sub(1)..=mid + 1)
-            .map_or(1.0, |w| w.iter().copied().fold(f32::INFINITY, f32::min))
     }
 
     /// Median of the recent f0 values, once there are enough of them.
@@ -754,11 +940,52 @@ impl Pitch {
         self.recent_len = (self.recent_len + 1).min(CONTINUITY_FRAMES);
     }
 
-    /// Forgets the recent f0 values of the continuity term (a new stream or speaker).
+    /// The speaker's median f0 in semitones re 100 Hz (the middle of its one-semitone bin), once
+    /// there are enough voiced frames.
+    fn speaker_median_st(&self) -> Option<f32> {
+        if self.speaker_len < SPEAKER_MIN_FRAMES {
+            return None;
+        }
+        let half = self.speaker_len / 2;
+        let mut seen = 0usize;
+        for (bin, &count) in self.speaker_hist.iter().enumerate() {
+            seen += usize::from(count);
+            if seen > half {
+                return Some((SPEAKER_ST_LO + bin as i32) as f32 + 0.5);
+            }
+        }
+        None
+    }
+
+    fn remember_speaker(&mut self, f0: f32) {
+        let bin = (hz_to_st(f0).floor() as i32 - SPEAKER_ST_LO).clamp(0, SPEAKER_BINS as i32 - 1);
+        let bin = bin as u8;
+        if self.speaker_len == SPEAKER_FRAMES {
+            let old = usize::from(self.speaker_ring[self.speaker_next]);
+            self.speaker_hist[old] -= 1;
+        } else {
+            self.speaker_len += 1;
+        }
+        self.speaker_ring[self.speaker_next] = bin;
+        self.speaker_hist[usize::from(bin)] += 1;
+        self.speaker_next = (self.speaker_next + 1) % SPEAKER_FRAMES;
+    }
+
+    /// Forgets the recent f0 values of the continuity term (a new stream or speaker). The
+    /// speaker's median f0 of the speaker check is kept (see [`Pitch::reset_speaker`]).
     pub fn reset_continuity(&mut self) {
         self.recent_len = 0;
         self.recent_next = 0;
         self.unvoiced_run = 0;
+        self.high_run = 0;
+    }
+
+    /// Forgets the speaker's median f0 of the speaker check (a new speaker).
+    pub fn reset_speaker(&mut self) {
+        self.speaker_hist = [0; SPEAKER_BINS];
+        self.speaker_len = 0;
+        self.speaker_next = 0;
+        self.high_run = 0;
     }
 
     /// Jitter since the start or the last [`Pitch::reset_jitter`].

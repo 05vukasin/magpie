@@ -15,9 +15,10 @@
 use std::path::{Path, PathBuf};
 
 use magpie_cli::eval::{
-    ACCEPT_TOLERANCE, AcceptMetrics, FlagPoint, Flags, SetRun, TurnClass, TurnResult, accept_line,
-    accept_metrics, by_source, classify, compare, eval2_calls_dir, evaluate_set, flag_line,
-    parse_baseline, parse_label, source_rows, totals, turn_flagged, turn_flags, verdict_lines,
+    ACCEPT_TOLERANCE, AcceptMetrics, CallBrief, FlagPoint, Flags, SetRun, TurnClass, TurnResult,
+    accept_line, accept_metrics, by_source, classify, compare, eval2_calls_dir, evaluate_set,
+    flag_line, parse_baseline, parse_label, source_rows, totals, turn_errors, turn_flagged,
+    turn_flags, turn_line, verdict_lines,
 };
 use magpie_cli::phone::PhoneProfile;
 
@@ -141,6 +142,7 @@ fn result(start: f64, end: f64, class: TurnClass, stress: Option<f64>) -> TurnRe
         expected_stress: None,
         stress,
         stress_settled: stress,
+        stress_max: stress,
     }
 }
 
@@ -207,6 +209,11 @@ fn metrics(set: &str, sep: f64, mae: f64, strong_read_calm: usize) -> AcceptMetr
         strong_read_calm_lag: strong_read_calm,
         strong_turns: 40,
         flags: Flags::default(),
+        turn_mae: Some(20.0),
+        turn_mae_lag: Some(18.0),
+        false_peaks: Some(10),
+        calm_turns: 50,
+        per_call: Vec::new(),
     }
 }
 
@@ -219,7 +226,7 @@ fn the_same_numbers_are_accepted() {
     let v = compare(&before, &before);
     assert!(v.accepted, "{:?}", v.reasons);
     assert!(verdict_lines(&v).ends_with("VERDICT accepted (both evals agree)"));
-    assert_eq!(v.changes.len(), 8);
+    assert_eq!(v.changes.len(), 14);
 }
 
 #[test]
@@ -328,8 +335,128 @@ fn the_accept_line_names_every_metric() {
     assert_eq!(
         line,
         "ACCEPT eval2  sep 10.0 (lag 11.0)  MAE 30.0  bands 5/10  strong<30 8/40 (lag 8)  \
-         restricted 0/0 (read calm 0)  low-arousal 0/0  calm flagged 0+0/0"
+         restricted 0/0 (read calm 0)  low-arousal 0/0  calm flagged 0+0/0  \
+         turnMAE 20.0 (lag 18.0)  false peaks 10/50"
     );
+}
+
+fn brief(name: &str, score: f64, abs_error: f64, false_peaks: usize) -> CallBrief {
+    CallBrief {
+        name: name.to_owned(),
+        score: Some(score),
+        abs_error: Some(abs_error),
+        false_peaks,
+        calm_peak: Some(if false_peaks > 0 { 65.0 } else { 40.0 }),
+    }
+}
+
+#[test]
+fn turn_error_and_false_peaks_are_part_of_the_rule() {
+    let before = [
+        metrics("staged", 20.0, 15.0, 4),
+        metrics("eval2", 10.0, 30.0, 8),
+    ];
+    // turn stress error +2.5 % on eval2: rejected
+    let mut worse = before.clone();
+    worse[1].turn_mae = Some(20.5);
+    let v = compare(&before, &worse);
+    assert_eq!(
+        v.reasons,
+        vec!["eval2: turn stress error rose by more than 2 % (20.00 -> 20.50)"]
+    );
+    // +1.5 %: within the rule
+    worse[1].turn_mae = Some(20.3);
+    assert!(compare(&before, &worse).accepted);
+    // one more false peak on staged: rejected
+    let mut peaks = before.clone();
+    peaks[0].false_peaks = Some(11);
+    let v = compare(&before, &peaks);
+    assert_eq!(
+        v.reasons,
+        vec!["staged: more calm turns with a false peak (10 -> 11)"]
+    );
+    // a baseline recorded before the turn metrics existed cannot judge them
+    let mut old = before.clone();
+    old[0].turn_mae = None;
+    old[0].false_peaks = None;
+    let v = compare(&old, &before);
+    assert_eq!(v.reasons.len(), 2, "{:?}", v.reasons);
+}
+
+#[test]
+fn a_worse_call_error_passes_only_when_false_peaks_were_removed() {
+    let mut before = [
+        metrics("staged", 20.0, 15.0, 4),
+        metrics("eval2", 10.0, 30.0, 8),
+    ];
+    before[0].per_call = vec![
+        brief("angry-caller", 67.8, 18.2, 2),
+        brief("calm-call", 20.0, 5.0, 1),
+        brief("loud-call", 80.0, 4.0, 0),
+    ];
+    let mut after = before.clone();
+    after[0].mae = Some(16.0);
+    after[0].turn_mae = Some(19.0);
+    after[0].false_peaks = Some(8);
+    after[0].per_call = vec![
+        brief("angry-caller", 47.0, 39.0, 0),
+        brief("calm-call", 15.0, 0.0, 0),
+        brief("loud-call", 79.0, 5.0, 0),
+    ];
+    let v = compare(&before, &after);
+    assert!(v.accepted, "{:?}", v.reasons);
+    assert_eq!(v.exceptions.len(), 1);
+    assert_eq!(
+        v.exception_calls,
+        vec![
+            "staged: angry-caller score 67.8 -> 47.0, error 18.2 -> 39.0, false peaks 2 -> 0, \
+             calm-turn peak 65.0 -> 40.0"
+        ]
+    );
+    let text = verdict_lines(&v);
+    assert!(
+        text.contains("VERDICT accepted with call-MAE exception (false peaks removed)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("call-MAE exception: staged: angry-caller"),
+        "{text}"
+    );
+    // the turn stress error did not improve: the call error rule applies
+    let mut flat = after.clone();
+    flat[0].turn_mae = Some(20.0);
+    let v = compare(&before, &flat);
+    assert!(!v.accepted);
+    assert!(
+        v.reasons[0].starts_with("staged: call-score error rose"),
+        "{:?}",
+        v.reasons
+    );
+    // false peaks did not fall: the call error rule applies
+    let mut same_peaks = after.clone();
+    same_peaks[0].false_peaks = Some(10);
+    assert!(!compare(&before, &same_peaks).accepted);
+}
+
+#[test]
+fn turn_errors_measure_turns_against_their_expected_stress() {
+    let mut a = result(0.0, 2.0, TurnClass::Calm, Some(30.0));
+    a.expected_stress = Some(15.0);
+    a.stress_settled = Some(20.0);
+    a.stress_max = Some(61.0);
+    let mut b = result(2.0, 4.0, TurnClass::Strong, Some(50.0));
+    b.expected_stress = Some(60.0);
+    b.stress_max = Some(90.0);
+    let mut c = result(4.0, 6.0, TurnClass::Calm, Some(20.0));
+    c.expected_stress = None;
+    c.stress_max = Some(60.0);
+    let e = turn_errors(&[a, b, c]);
+    assert_eq!(e.n, 2);
+    assert_eq!(e.mae, Some(12.5));
+    assert_eq!(e.mae_lag, Some(7.5));
+    assert_eq!(e.calm_turns, 2);
+    assert_eq!(e.false_peaks, 1);
+    assert!(turn_line(&e).contains("turn MAE 12.5 (lag 7.5) over 2 turns; false peaks 1/2"));
 }
 
 #[test]

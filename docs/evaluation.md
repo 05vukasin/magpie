@@ -135,13 +135,29 @@ turns, separation plain and lag-aware, strong turns read as calm, call-score err
 and the flags); then one `ACCEPT` line per set with the metrics the loop compares:
 
 ```text
-ACCEPT staged sep ... (lag ...)  MAE ...  bands h/n  strong<30 k/n (lag k)  restricted h/n (read calm k)  low-arousal h/n  calm flagged r+l/n
+ACCEPT staged sep ... (lag ...)  MAE ...  bands h/n  strong<30 k/n (lag k)  restricted h/n (read calm k)  low-arousal h/n  calm flagged r+l/n  turnMAE ... (lag ...)  false peaks k/n
 ACCEPT eval2  ...
 ```
 
 With `--baseline` (the `--json` report of the run before the change) it adds every compared
 metric before and after and a `VERDICT accepted` or `VERDICT rejected: <reasons>` line; the
 JSON report holds the same (`acceptance`, `verdict`), plus every call and the totals per source.
+
+**Turn stress error and false peaks.** Every table also has a `TOTAL turns` line, and the
+per-source lines a `tMAE` and `fp` column:
+
+- the *turn stress error* is the mean absolute difference between each turn's stress and its
+  `expected_stress`, over the turns that have both (the plain turn stress, and next to it the
+  lag-aware one);
+- a *false peak* is a calm turn whose highest stress reading (the speaker's frames ending
+  inside `(start, end + 0.2 s]`, the window of the plain turn stress) is above 60; the count is
+  given against the calm turns with a reading.
+
+The call score is driven by the peaks of the stress track, so a peak inside a calm turn of a
+strong call can bring the call score nearer its label while the turn itself is badly wrong
+(one staged call reads its expected score mostly because of a peak inside the caller's neutral
+closing turn). These two numbers judge the turns themselves. The JSON report has `stress_max`
+per turn and `turn_errors` per call, per source and in the totals.
 
 **Restricted and low arousal.** A turn labelled `restricted` is a hit when the engine marks at
 least one of its frames as possibly restricted speech; it is also counted when its plain turn
@@ -158,7 +174,21 @@ channel (`--phone phone` is the reference) and the same calls,
 - the separation (strong minus calm, plain turn stress) does not fall by more than 2 % of its
   earlier value;
 - the call-score mean absolute error does not rise by more than 2 % of its earlier value;
+- the turn stress error (plain) does not rise by more than 2 % of its earlier value;
+- the number of calm turns with a false peak does not go up;
 - the number of strong (distressed) turns read as calm does not go up.
+
+**Call-score exception.** When the call-score error of a set rises by more than 2 % while, on
+that set, the turn stress error falls and the false peaks fall, the set passes and the verdict
+reads `VERDICT accepted with call-MAE exception (false peaks removed)`, followed by the calls
+whose score fell while their error rose and a false peak inside one of their calm turns
+disappeared or shrank (fewer false peaks, or a highest calm-turn stress that was above 60 and
+fell by a point or more), each with its score, error, false peaks and highest calm-turn stress
+before and after (or a line saying no call matched). Every other rule still applies, the call
+score stays reported, and a reviewer should read those calls: the exception exists because
+removing a false peak lowers the score of a strong call whose peak was in the wrong place, not
+to excuse a lost peak of a distressed turn. A baseline report made before the turn metrics
+existed cannot judge them and is refused; record a new one.
 
 Speed and memory keep their own 2 % rule. The lag-aware separation, band hits and the
 restricted and low-arousal hits are reported next to these and should be read, but do not

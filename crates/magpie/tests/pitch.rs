@@ -37,6 +37,26 @@ fn voice(f0: f64, secs: f64, odd: f64) -> Vec<f32> {
     x.iter().map(|v| (0.5 * v / peak) as f32).collect()
 }
 
+/// Harmonic series on `f0` up to 8 kHz with amplitudes `1 / h`, the harmonics that are not a
+/// multiple of three multiplied by `other` (a first formant near the third harmonic of a low
+/// voice: on the phone band the frame is then nearly periodic at a third of the period), peak
+/// scaled to 0.5.
+fn voice3(f0: f64, secs: f64, other: f64) -> Vec<f32> {
+    let n = (secs * SR) as usize;
+    let mut x = vec![0f64; n];
+    let mut h = 1u32;
+    while f64::from(h) * f0 < SR / 2.0 {
+        let a = if h.is_multiple_of(3) { 1.0 } else { other } / f64::from(h);
+        let w = 2.0 * std::f64::consts::PI * f0 * f64::from(h) / SR;
+        for (i, v) in x.iter_mut().enumerate() {
+            *v += a * (w * i as f64).sin();
+        }
+        h += 1;
+    }
+    let peak = x.iter().fold(0f64, |m, v| m.max(v.abs())).max(1e-9);
+    x.iter().map(|v| (0.5 * v / peak) as f32).collect()
+}
+
 /// Harmonic series on `f0` with amplitudes `h^-power` and all harmonics (the wideband test
 /// voices of the prosody tests), peak scaled to 0.5.
 fn wideband(f0: f64, power: f64, secs: f64) -> Vec<f32> {
@@ -214,6 +234,113 @@ fn weak_odd_harmonics_on_the_phone_band_are_not_doubled() {
     }
 }
 
+/// Frames of `track[from..]` (voiced ones) within `tol` of `hz`, and the voiced count.
+fn near_count(track: &[Option<f32>], from: usize, hz: f64, tol: f64) -> (usize, usize) {
+    let voiced: Vec<f64> = track[from..]
+        .iter()
+        .flatten()
+        .map(|&f| f64::from(f))
+        .collect();
+    let near = voiced
+        .iter()
+        .filter(|&&f| (f - hz).abs() / hz < tol)
+        .count();
+    (near, voiced.len())
+}
+
+#[test]
+fn third_harmonic_errors_on_the_phone_band_are_corrected() {
+    // A low voice whose third harmonic dominates: with the fundamental missing plain YIN reads
+    // three times the f0 (a 120 Hz voice near 360 Hz); the 3 tau check reports the true f0.
+    for hz in [120.0, 140.0, 160.0] {
+        let x = phone(&voice3(hz, 0.8, 0.1));
+        let mut plain = Pitch::with_octave(PitchConfig::default(), OctaveConfig::OFF);
+        let len = plain.frame_len();
+        let n = (x.len() - len) / HOP;
+        let track = pitch_track(&mut plain, n, |k| x[k * HOP..k * HOP + len].to_vec());
+        let (tripled, voiced) = near_count(&track, 10, 3.0 * hz, 0.04);
+        assert!(
+            tripled * 2 > voiced,
+            "{hz} Hz: plain YIN tripled only {tripled} of {voiced} frames (the test lost its point)"
+        );
+        // the octave checks of the earlier releases do not fix it
+        let mut octave = Pitch::with_octave(PitchConfig::default(), OctaveConfig::OCTAVE_ONLY);
+        let track = pitch_track(&mut octave, n, |k| x[k * HOP..k * HOP + len].to_vec());
+        let (right, voiced) = near_count(&track, 10, hz, 0.03);
+        assert!(
+            right * 2 < voiced,
+            "{hz} Hz: octave-only already right on {right} of {voiced}"
+        );
+
+        let frames = run(&x);
+        assert_tracks(&frames, 10, frames.len(), hz, 0.03, "third harmonic");
+    }
+}
+
+#[test]
+fn a_true_high_voice_is_not_folded_by_the_third_check() {
+    // A 330 Hz voice (no speaker history): 3 tau is periodic too, but no better, so it stays.
+    for x in [phone(&voice(330.0, 0.6, 1.0)), voice(330.0, 0.6, 1.0)] {
+        let frames = run(&x);
+        assert_tracks(&frames, 10, frames.len(), 330.0, 0.03, "330 Hz");
+    }
+}
+
+/// Only the speaker check (no octave check, no continuity): plain YIN plus the fold of frames
+/// far above the speaker's median f0.
+const SPEAKER_ONLY: OctaveConfig = OctaveConfig {
+    check: false,
+    continuity: false,
+    third: false,
+    ..OctaveConfig::DEFAULT
+};
+
+#[test]
+fn a_short_rise_far_over_the_speakers_median_is_folded_down() {
+    // 1.6 s of a plain 120 Hz voice (the speaker's median), then 80 ms where the third harmonic
+    // dominates (plain YIN reads 360 Hz, +19 st), then the plain voice again.
+    let mut x = voice(120.0, 1.6, 1.0);
+    x.extend(voice3(120.0, 0.08, 0.1));
+    x.extend(voice(120.0, 0.4, 1.0));
+    let x = phone(&x);
+    let len = 780;
+    let n = (x.len() - len) / HOP;
+    let frame_of = |k: usize| x[k * HOP..k * HOP + len].to_vec();
+    let mut plain = Pitch::with_octave(PitchConfig::default(), OctaveConfig::OFF);
+    let raw = pitch_track(&mut plain, n, frame_of);
+    // frame 160 is the first fully inside the 80 ms part, frame 163 the last
+    let (tripled, _) = near_count(&raw[160..164], 0, 360.0, 0.04);
+    assert_eq!(
+        tripled,
+        4,
+        "plain YIN tripled {tripled} of 4 frames: {:?}",
+        &raw[150..175]
+    );
+    let mut p = Pitch::with_octave(PitchConfig::default(), SPEAKER_ONLY);
+    let track = pitch_track(&mut p, n, frame_of);
+    let (right, voiced) = near_count(&track[150..175], 0, 120.0, 0.03);
+    assert_eq!(right, voiced, "speaker check: {:?}", &track[150..175]);
+}
+
+#[test]
+fn a_rise_over_the_speakers_median_that_lasts_is_followed() {
+    // 1.6 s at 120 Hz, then 700 ms of a real 400 Hz voice (+21 st): the first frames are
+    // folded, after the follow time (100 ms) the high voice is reported.
+    let mut x = voice(120.0, 1.6, 1.0);
+    x.extend(voice(400.0, 0.7, 1.0));
+    let frames = run(&phone(&x));
+    // 400 Hz starts at sample 25600 (frame 160 is the first fully inside it)
+    assert_tracks(
+        &frames,
+        180,
+        frames.len(),
+        400.0,
+        0.03,
+        "real rise, after 200 ms",
+    );
+    assert_tracks(&frames, 10, 155, 120.0, 0.03, "before the rise");
+}
+
 #[test]
 fn octave_jump_that_lasts_is_followed_after_a_short_delay() {
     // 120 Hz for 500 ms, 240 Hz for 300 ms, 120 Hz for 300 ms, on the phone band.
@@ -377,6 +504,10 @@ fn octave_settings_never_panic() {
         up_margin: -1.0,
         up_gate: f32::NAN,
         hold_margin: 1e9,
+        third_up_margin: f32::NAN,
+        speaker_jump_st: f32::NEG_INFINITY,
+        speaker_margin: f32::NAN,
+        speaker_follow_frames: u32::MAX,
         ..OctaveConfig::DEFAULT
     };
     let x = phone(&voice(120.0, 0.3, 0.2));
