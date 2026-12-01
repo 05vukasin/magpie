@@ -6,7 +6,35 @@ All notable changes to magpie are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **WAV reader at any sample rate**: `magpie-cli` reads WAV files at 4 to 384 kHz; rates
+  other than 16 and 8 kHz (whose paths are unchanged) go through a deterministic polyphase
+  windowed-sinc resampler (`wav::resample`: Blackman window, 16 zero crossings, cut-off at
+  0.94 of the lower Nyquist frequency, unit DC gain, zero phase).
+- **Vocal event evaluation and calibration** (`magpie-cli calib events-dump`, `events-eval`,
+  `events-why`, `events-fit`; `train/build_events.py`): about 8,100 clean-licence clips
+  (FSD50K CC0 / CC BY, BERSt, Thorsten-Voice, CREMA-D and Emo-DB calls), with and without the
+  phone channel, recall / specificity / false alarms per minute / confusion per class, and a
+  replay of the detectors on recorded inputs for fitting. `EventInput`,
+  `EventDetector::push_input` and `events::trace` (with `calib-trace`) make the replay
+  exact. FSD50K clip credits ship in `docs/ATTRIBUTION-FSD50K.md`.
+
 ### Changed
+
+- **Crying detector reads a caller who cries from the first word** (numeric change; new
+  `EventConfig` fields `cry_prior_st`, `cry_abs_lo_st`, `cry_abs_hi_st`,
+  `cry_sob_release_ms`, `cry_pitch_weight`, breaking for `EventConfig` literals): the pitch
+  rise is measured from the lower of the speaker's baseline and the population pitch prior,
+  it counts only while f0 is also high for the population, and the sob pattern is held for
+  about a second; thresholds fitted on FSD50K / BERSt / acted negatives under a false-alarm
+  ceiling of 0.05 per minute of speech. Held-out adult crying clips 0/9 to 1/9; staged calls
+  (phone channel): both crying calls detected (0 before), separation 20.6 to 23.6, call-score
+  error 22.8 to 15.7, strong turns read calm unchanged. See `docs/calibration.md`.
+- **Laughing thresholds fitted** (numeric change): syllable rate 3 to 8 Hz, strength 0.5 to
+  0.6, regularity (CV) 0.3 to 0.55, breathy share 0.1 to 0.2. Held-out laughter recall 11 to
+  20 % through the phone channel (13 to 26 % clean) at 0.18 (0.38) false alarms per minute of
+  speech.
 
 - **Crying detector without f0 instability** (breaking for `EventConfig` literals): the
   "unstable pitch" branch of the crying pitch cue (mean frame-to-frame f0 jump, a jitter-like

@@ -126,6 +126,92 @@ pub enum CalibCmd {
         #[arg(long, value_name = "SECONDS", default_value_t = eval::DEFAULT_SETTLE_S)]
         settle: f64,
     },
+    /// Run every clip of an event manifest through the engine and write the event dump.
+    EventsDump {
+        /// The manifest CSV (`train/build_events.py`).
+        #[arg(long, value_name = "CSV")]
+        manifest: PathBuf,
+        /// Simulated telephone channel (see `--phone` of `eval`).
+        #[arg(long, value_name = "PROFILE", default_value = "none")]
+        phone: crate::phone::PhoneProfile,
+        /// Output dump.
+        #[arg(long, value_name = "OUT")]
+        out: PathBuf,
+        /// Worker threads.
+        #[arg(long, default_value_t = 3)]
+        threads: usize,
+        /// Only the rows of this corpus, split or class.
+        #[arg(long, value_name = "NAME")]
+        only: Option<String>,
+    },
+    /// Event metrics of a dump: the engine's own scores, or a replay with the shipped settings.
+    EventsEval {
+        /// The event dump.
+        #[arg(long, value_name = "DUMP")]
+        dump: PathBuf,
+        /// Manifest whose classes and splits replace those stored in the dump.
+        #[arg(long, value_name = "CSV")]
+        manifest: Option<PathBuf>,
+        /// Replay the detectors with the compiled settings (and any `--set`) instead of reading
+        /// the engine's scores.
+        #[arg(long)]
+        replay: bool,
+        /// Override a setting of the event detectors (repeatable): `name=value`, or `previous`
+        /// to start from the settings shipped before this calibration.
+        #[arg(long = "set", value_name = "NAME=VALUE")]
+        set: Vec<String>,
+        /// Worker threads of the replay.
+        #[arg(long, default_value_t = 3)]
+        threads: usize,
+    },
+    /// Per-reason statistics of the event detectors on the clips of one class (replay).
+    EventsWhy {
+        /// The event dump.
+        #[arg(long, value_name = "DUMP")]
+        dump: PathBuf,
+        /// The class.
+        #[arg(long)]
+        class: String,
+        /// The split.
+        #[arg(long, default_value = "fit")]
+        split: String,
+        /// Instead, write per-clip reason statistics of every clip of the split to this CSV.
+        #[arg(long, value_name = "OUT_CSV")]
+        csv: Option<PathBuf>,
+        /// Override a setting of the event detectors (repeatable): `name=value`, or `previous`
+        /// to start from the settings shipped before this calibration.
+        #[arg(long = "set", value_name = "NAME=VALUE")]
+        set: Vec<String>,
+    },
+    /// Fit the event detector settings on the FIT clips of a dump (replay); report the others.
+    EventsFit {
+        /// The dump fitted on (only its FIT clips are used).
+        #[arg(long, value_name = "DUMP")]
+        fit: PathBuf,
+        /// Dumps reported before and after (their HELD-OUT and extra clips).
+        #[arg(long, value_name = "DUMP")]
+        report: Vec<PathBuf>,
+        /// Manifest whose classes and splits replace those stored in the dumps.
+        #[arg(long, value_name = "CSV")]
+        manifest: Option<PathBuf>,
+        /// Largest number of sweeps.
+        #[arg(long, default_value_t = 3)]
+        sweeps: usize,
+        /// False alarms per minute of speech allowed on the speech negatives, one value for
+        /// every detector or five (cry, laugh, shout, scream, restricted); default
+        /// `0.2,0.5,1,0.3,0.3`.
+        #[arg(long, value_delimiter = ',')]
+        ceiling: Vec<f64>,
+        /// Only the settings of this detector (cry, laugh, shout, scream, restricted).
+        #[arg(long)]
+        detector: Option<String>,
+        /// Start from the shipped settings with these overrides (repeatable): `name=value`.
+        #[arg(long = "set", value_name = "NAME=VALUE")]
+        set: Vec<String>,
+        /// Worker threads.
+        #[arg(long, default_value_t = 3)]
+        threads: usize,
+    },
     /// Population pitch priors per sex from the neutral turns of single-speaker calls.
     Priors {
         /// Directory of label files (each with a `sex` field).
@@ -170,6 +256,67 @@ pub fn run(cmd: CalibCmd) -> Result<(), String> {
             start.as_deref(),
         ),
         CalibCmd::Priors { labels, audio } => run_priors(&labels, &audio),
+        CalibCmd::EventsDump {
+            manifest,
+            phone,
+            out,
+            threads,
+            only,
+        } => crate::events_calib::run_dump(&manifest, &phone, &out, threads, only.as_deref()),
+        CalibCmd::EventsEval {
+            dump,
+            manifest,
+            replay,
+            set,
+            threads,
+        } => crate::events_calib::run_eval(
+            &dump,
+            manifest.as_deref(),
+            if replay {
+                Some(crate::events_calib::with_sets(&set)?)
+            } else {
+                None
+            },
+            threads,
+        ),
+        CalibCmd::EventsFit {
+            fit,
+            report,
+            manifest,
+            sweeps,
+            ceiling,
+            detector,
+            set,
+            threads,
+        } => {
+            let only = crate::events_calib::detector_index(detector.as_deref())?;
+            crate::events_calib::run_fit(
+                &fit,
+                &report,
+                manifest.as_deref(),
+                (
+                    sweeps,
+                    crate::events_calib::ceilings(&ceiling)?,
+                    threads,
+                    only,
+                ),
+                crate::events_calib::with_sets(&set)?,
+            )
+            .map(|_| ())
+        }
+        CalibCmd::EventsWhy {
+            dump,
+            class,
+            split,
+            csv,
+            set,
+        } => {
+            let cfg = crate::events_calib::with_sets(&set)?;
+            match csv {
+                Some(out) => crate::events_calib::run_why_csv(&dump, &split, cfg, &out),
+                None => crate::events_calib::run_why(&dump, &class, &split, cfg),
+            }
+        }
     }
 }
 

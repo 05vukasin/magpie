@@ -22,7 +22,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Analyse one WAV file (16-bit PCM or 32-bit float, 16 or 8 kHz): frames, then the call score.
+    /// Analyse one WAV file (16-bit PCM or 32-bit float, any rate): frames, then the call score.
     Analyze {
         /// The WAV file.
         file: PathBuf,

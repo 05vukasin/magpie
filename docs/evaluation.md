@@ -122,6 +122,33 @@ crate (MIT or Apache-2.0); AGC through WebRTC audio processing (BSD-3-Clause, th
 build stays pure Rust. The ITU-T STL tools (a copyleft-style licence), FFmpeg builds with
 opencore and SoX are usable only as external tools, never vendored.
 
+## Vocal event evaluation
+
+The vocal event detectors have their own evaluation on clip corpora that allow commercial use
+(FSD50K CC0 / CC BY clips, BERSt, Thorsten-Voice emotional, and the CREMA-D / Emo-DB calls as
+acted negatives): about 8,100 clips, 27 hours of calls with their lead-ins, each run through
+the engine with and without the simulated telephone channel. Corpora, splits, metrics, the
+calibration done on them and the numbers are in [calibration](calibration.md#vocal-events).
+The steps:
+
+```sh
+python3 -I train/build_events.py <data root> manifest.csv      # clip list, splits, lead-ins
+magpie-cli calib events-dump --manifest manifest.csv --phone phone --out phone.dump
+magpie-cli calib events-eval --dump phone.dump                 # engine scores, per split
+magpie-cli calib events-why --dump phone.dump --class cry      # per-reason statistics
+magpie-cli calib events-fit --fit phone.dump --report phone.dump --report clean.dump
+```
+
+(`magpie-cli` built with `--features calib`.) Each clip is played after a short lead-in of the
+same speaker's ordinary speech where the corpus has one (BERSt, Thorsten), so the baseline is
+the speaker's usual voice; FSD50K clips have none and are cold starts. A detector fires on a
+clip when its score passes 0.5 anywhere in the clip; the report gives recall, specificity,
+balanced accuracy, false alarms per minute of speech and the AUC of the clip maxima per
+detector, a confusion table per class (the share of clips on which each detector fires) and,
+for Thorsten, the stress and arousal of each speaking style against the neutral reading of
+the same sentence. The WAV reader resamples any rate to 16 kHz (a windowed-sinc filter), so
+the 44.1, 48 and 22.05 kHz corpora are read as they are.
+
 ## Validating the call score
 
 The call score is a vocal distress level, not a risk assessment, and its bands ("calm / mild",

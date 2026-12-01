@@ -20,6 +20,9 @@ or on the staged calls.
 | CREMA-D | Open Database License 1.0 (database), Database Contents License 1.0 (contents) | 91 actors, 6 emotions (anger, disgust, fear, happy, neutral, sad), 12 sentences, intensity low / medium / high on one sentence |
 | Berlin Emo-DB 2.0 | Creative Commons Attribution 4.0 | 10 speakers, 7 emotions (anger, boredom, disgust, fear, happiness, neutral, sadness); the items flagged ambiguous in 2.0 are left out |
 | PVQD | Creative Commons Attribution 4.0 | not used in this round (voice-quality ratings, for a later breathiness / strain calibration) |
+| FSD50K | dataset CC BY 4.0; only clips whose own licence is CC0 1.0 or CC BY 3.0 | vocal event clips (crying, screaming, shouting, laughing, whispering, sighs and breathing) and speech negatives; see [Vocal events](#vocal-events) |
+| BERSt | Creative Commons Attribution 4.0 | the same speakers' normal and shouted phrases recorded on smartphones; see [Vocal events](#vocal-events) |
+| Thorsten-Voice emotional v02 | Creative Commons Zero 1.0 | one speaker, the same sentences neutral, angry, sleepy and whispered; an extra held-out check only |
 
 Attribution:
 
@@ -109,7 +112,8 @@ the Emo-DB held-out speakers were never used in a decision.
 | `pause_ratio_dev` high (more pauses) | `trap(0.15, 0.35, INF, INF)` | `trap(0.075, 0.175, INF, INF)` |
 | D10 (flatter spectrum while speaking faster) weight | 1.0 | 0.2 |
 
-Every other membership, rule weight and event threshold keeps its first-guess value.
+Every other membership and rule weight keeps its first-guess value; the crying and laughing
+thresholds were fitted later ([Vocal events](#vocal-events)).
 
 **Population pitch priors** (`baseline::PITCH_PRIOR_FEMALE`, `PITCH_PRIOR_MALE`), measured
 with magpie's own pitch tracker on the neutral clips of the FIT speakers, for a future cold
@@ -183,3 +187,188 @@ the pitch deviation carries almost nothing once the shout score (which contains 
   ramp. Moving the ramp to +12 to +16 or +13 to +17 st halves them but loses the only
   scream the staged calls catch, so it was not kept; an octave-jump check in the detector is
   the better fix.
+
+## Vocal events
+
+The event detectors (crying, laughing, shouting, screaming, possibly restricted speech) were
+evaluated on clip corpora that allow commercial use and two of them (crying, laughing) were
+recalibrated. As above, this is acted or crowd-sourced audio, not real callers.
+
+### Data
+
+| Corpus | Licence | Clips used | Split |
+|--------|---------|------------|-------|
+| FSD50K (Fonseca et al. 2022) | dataset CC BY 4.0; clips CC0 1.0 or CC BY 3.0 only | 3,016: crying 115, screaming 326, shout or yell 355 + 183, laughter or giggle 944 + 151, whispering 220, sigh / gasp / breathing (other) 618, speech negatives 500 | by Freesound uploader (no uploader on both sides): 708 FIT, 305 HELD-OUT uploaders |
+| BERSt (Tuttosi et al. 2025) | CC BY 4.0 | 4,520 phrases, shout (shouted or screamed) or no-shout | the corpus' own speaker splits: train and validation FIT, test HELD-OUT |
+| CREMA-D, Emo-DB 2.0 | see above | the one-speaker calls of the stress calibration, as hard negatives (acted emotional speech) | their FIT / HELD-OUT speakers |
+| Thorsten-Voice emotional v02 (Mueller and Kreutz 2021) | CC0 1.0 | 100 sentences each neutral, angry, sleepy and whispered (one male speaker) | extra held-out check |
+
+Most FSD50K crying clips are infants or small children (about 400 Hz and up, the opposite of
+an adult caller). A crying clip whose title names one is reported as `cry-infant` and is
+neither a positive nor a negative of the crying detector; the 53 others (adult or unknown) are
+the crying positives: 44 FIT, 9 HELD-OUT. The held-out crying numbers are therefore very
+uncertain.
+
+Attribution:
+
+- E. Fonseca, X. Favory, J. Pons, F. Font, X. Serra. FSD50K: an open dataset of human-labeled
+  sound events. *IEEE/ACM Transactions on Audio, Speech, and Language Processing* 30:829-852,
+  2022. Dataset: https://zenodo.org/records/4060432 (CC BY 4.0). Every clip used is credited
+  with its Freesound id, title, uploader, link and licence in
+  [ATTRIBUTION-FSD50K.md](ATTRIBUTION-FSD50K.md) (CC BY 3.0 clips require it).
+- P. Tuttosi et al. BERSting at the Screams: A Benchmark for Distanced, Emotional and Shouted
+  Speech Recognition. *Computer Speech and Language*, 2025; arXiv:2505.00059. Dataset:
+  Rosie-Lab/BERSt on Hugging Face, CC BY 4.0.
+- T. Mueller, D. Kreutz. Thorsten-Voice Dataset 2021.06 emotional (2.0). Zenodo, 2021,
+  doi:10.5281/zenodo.5525023, CC0 1.0 (no attribution required; cited as a courtesy).
+
+No audio, label or per-clip value of these corpora is stored in the repository; magpie ships
+only the fitted thresholds below.
+
+### Method
+
+`train/build_events.py` (standard library only) writes a manifest: one row per clip with its
+classes, split, group and lead-in. The engine reads events relative to the speaker's own
+baseline, so where the corpus has the same speaker's ordinary speech the clip is played after
+a **lead-in** of it: for BERSt, the first (normal effort) no-shout phrase of each of the
+speaker's recordings, the clip's own recording first, up to 4 s; for Thorsten, 12 s of the
+neutral reading of other sentences. FSD50K has no same-speaker neutral speech, so every
+FSD50K clip is a **cold start**: the baseline warms up on the clip itself after 1 s of voiced
+frames, which is how a caller who cries or shouts from the first word is read.
+
+`magpie-cli calib events-dump` (built with the `calib` feature) resamples every clip to
+16 kHz (the WAV reader's windowed-sinc resampler), plays it through the simulated telephone
+channel (`--phone phone`) or not (`none`), runs the streaming engine and stores the engine's
+event scores per 100 ms step of the clip and the detector inputs of every 10 ms frame
+(`magpie::events::trace`). `calib events-eval` reports the metrics; `calib events-fit`
+searches the settings by replaying the detectors on the recorded inputs (about one second
+per evaluation of 6,000 clips). A replay is exact on the settings the dump was made with; with
+new settings it misses only the feedback of events on the baseline (the engine freezes it
+while an event is active), so every result below is a full engine run.
+
+**Metrics.** A detector fires on a clip when its score goes above 0.5 at any step of the clip.
+Recall is the share of the positive clips (crying: `cry`; laughing: laughter and giggle;
+shouting: shout or yell and BERSt shouts; screaming: screaming; restricted: whispering) on
+which it fires; specificity the share of negative clips on which it stays quiet (speech, the
+BERSt no-shout phrases, Thorsten neutral, acted emotional calls and the clips of unrelated
+classes: a shout is not a negative of the scream detector, acted anger not a negative of the
+shout detector); balanced accuracy the mean of the two; false alarms per minute the onsets on
+the speech negatives over their minutes of non-pause frames.
+
+**Objective and constraints.** Coordinate descent (fixed order, ties keep the current value),
+per detector, on the FIT clips through the phone channel: balanced accuracy plus a quarter of
+the AUC of the per-clip maxima (without that smooth term no single step moves a detector that
+never reaches 0.5 yet), minus a steep penalty once the false alarms on speech pass a ceiling:
+0.05 per minute for crying (a crying flag on a calm caller is costly), 0.5 for laughing, 1 for
+shouting, 0.3 for screaming and restricted speech. Every candidate keeps each membership's
+`lo` below its `hi`, so each detector stays a `min` / `max` of ramps that never fall as their
+cue grows (the monotonic constraints). A change is kept only if the HELD-OUT metrics improve
+with and without the phone channel, and the staged calls (evaluation only) do not lose more
+than 2 % of separation or gain more than 2 % of call-score error, and no more strong turns
+read as calm.
+
+### Why crying never fired, and the structural change
+
+On the FSD50K adult crying clips through the phone channel the former rule needed, on the
+same frames, a paced sob pattern (above 0.5 on 16 % of the frames), a pitch rise over the
+speaker's baseline (9 %: in a cold start the baseline is the crying voice itself) and lower
+periodicity (10 %: these cries stay harmonic), then 2 s of the last 3 s above 0.6. It fired
+on 0 of 44 FIT clips. Three structural changes, each with a setting that turns it off:
+
+- the pitch rise is measured from the lower of the speaker's baseline and the nearer
+  population pitch prior (`baseline::PITCH_PRIOR_FEMALE` / `MALE`, measured on CREMA-D and
+  Emo-DB, above) plus `cry_prior_st`, so a caller crying from the first word still shows a
+  rise;
+- the rise counts only while f0 is also high for the population (`cry_abs_lo_st` to
+  `cry_abs_hi_st` over the prior median): with the prior anchor alone the read neutral
+  sentences of Thorsten fired crying on 11 % of the clips;
+- the sob pattern is held (`cry_sob_release_ms`), so the paced bursts and the voice cues need
+  not coincide frame by frame.
+
+A branch where pitch alone carries the voice evidence (`cry_pitch_weight`) found more crying
+on FSD50K but fired on 9 of the 16 staged calls without crying (emotional film and acted
+speech reaches crying pitch); it stays off (0).
+
+### Fitted values
+
+| Setting | Before | After |
+|---------|--------|-------|
+| `cry_prior_st` (new) | off (infinite) | 1 st over the prior median |
+| `cry_abs_lo_st` .. `cry_abs_hi_st` (new) | off | 6 .. 8 st over the prior median (female: 263 to 296 Hz; male: 163 to 183 Hz) |
+| `cry_sob_release_ms` (new) | 0 (off) | 1000 |
+| `cry_f0_lo_st` .. `cry_f0_hi_st` | 1.5 .. 4.5 | 0 .. 6 |
+| `cry_breath_strength_lo` .. `hi` | 0.2 .. 0.4 | 0.15 .. 0.25 |
+| `cry_min_bursts` | 2 | 1 |
+| `cry_burst_hi_ms` | 300 | 400 |
+| `laugh_hz_lo` .. `laugh_hz_hi` | 3.5 .. 7 Hz | 3 .. 8 Hz |
+| `laugh_strength_lo` | 0.4 | 0.5 |
+| `laugh_cv_lo` .. `laugh_cv_hi` | 0.15 .. 0.35 | 0.3 .. 0.55 |
+| `laugh_breathy_lo` .. `laugh_breathy_hi` | 0.2 .. 0.4 | 0.1 .. 0.2 |
+
+Shouting, screaming and restricted speech keep their settings: their fits did not improve the
+held-out numbers (shouting: the false-alarm ceiling cost half the recall, the held-out
+balanced accuracy fell from 0.656 to 0.577; screaming: 0.501 to 0.506 with more false alarms;
+restricted: recall 0 to 14 % of the held-out whispers for three times the false alarms on
+speech, while the restricted score feeds the never-calm guard of the stress rules).
+
+### Results
+
+Full engine runs, HELD-OUT clips (FSD50K and BERSt; recall / specificity / balanced accuracy /
+false alarms per minute of speech):
+
+| Detector | Channel | Before | After |
+|----------|---------|--------|-------|
+| crying (9 adult clips) | phone | 0/9, 99.8 %, 0.499, 0.04 | 1/9, 98.8 %, 0.549, 0.07 |
+| crying | clean | 0/9, 99.8 %, 0.499, 0.00 | 1/9, 98.6 %, 0.549, 0.03 |
+| laughing (208 clips) | phone | 23/208, 99.3 %, 0.552, 0.04 | 42/208, 98.4 %, 0.593, 0.18 |
+| laughing | clean | 28/208, 99.2 %, 0.563, 0.07 | 55/208, 97.0 %, 0.617, 0.38 |
+| shouting (327 clips) | phone | 114/327, 96.4 %, 0.656, 1.02 | unchanged |
+| shouting | clean | 137/327, 95.4 %, 0.687, 1.28 | unchanged (95.2 %, 1.31) |
+| screaming (99 clips) | phone / clean | 1/99 / 3/99 | unchanged |
+| restricted (35 whisper clips) | phone / clean | 0/35 / 0/35 | unchanged |
+
+Confusion on the HELD-OUT clips through the phone channel, after (share of clips on which
+each detector fires):
+
+| Class | Clips | cry | laugh | shout | scream | restricted |
+|-------|-------|-----|-------|-------|--------|------------|
+| crying (adult) | 9 | 11.1 % | 0 % | 11.1 % | 0 % | 0 % |
+| crying (infant) | 10 | 20.0 % | 0 % | 0 % | 0 % | 10.0 % |
+| laughing | 208 | 1.0 % | 20.2 % | 3.4 % | 0.5 % | 1.0 % |
+| screaming | 99 | 1.0 % | 4.0 % | 6.1 % | 1.0 % | 0 % |
+| shouting (FSD50K) | 89 | 2.2 % | 1.1 % | 2.2 % | 1.1 % | 1.1 % |
+| shouting (BERSt) | 238 | 0 % | 0 % | 47.1 % | 1.3 % | 0 % |
+| whispering | 35 | 5.7 % | 8.6 % | 0 % | 0 % | 0 % |
+| sigh, gasp, breathing | 165 | 3.6 % | 3.6 % | 0.6 % | 0 % | 4.8 % |
+| speech (FSD50K) | 127 | 1.6 % | 3.9 % | 3.9 % | 3.1 % | 2.4 % |
+| speech (BERSt no-shout) | 291 | 0 % | 0 % | 5.5 % | 0.3 % | 0 % |
+
+Acted emotional calls (CREMA-D held-out, 54 calls of about 100 s; before by replay): a cry
+event in 0 % before and 1.9 % after through the phone channel (0 % and 0 % clean), a laugh
+event in 22 % before and 52 % after (28 % and 61 % clean).
+
+Thorsten (extra check, same sentences, after 12 s of the speaker's neutral reading): angry
+reads higher stress than neutral for 98 of 100 sentences (phone) and 100 of 100 (clean), and
+fires shouting on 91 % and 90 %; sleepy reads lower arousal than neutral for 63 of 100
+(phone) and 30 of 100 (clean) sentences and never sets the low-arousal flag (it needs 10 s of
+speech); whispering never fires restricted speech, before or after. Its whispered frames keep a
+voicing probability of 0.3 to 0.6 and a flatness below 0.2 on 60 % of the frames, and the
+files are loudness-normalised, so neither the unvoiced nor the quiet cue carries.
+
+On the staged calls (phone channel, evaluation only, not in the repository): separation
+20.6 to 23.6, call-score error 22.8 to 15.7, band hits 7 to 10 of 18, strong turns read calm
+4 of 69 both; lag-aware separation 20.8 to 24.1 and strong read calm 5 to 4 of 69. Crying
+onsets: 2 in the 2 crying calls (0 before) and 4 in the 16 others (1 before), 2 of them in a
+fear-to-scream call. One calm call loses its band (error 13.7 to 42.7): crying evidence below
+the event threshold raises its stress through the crying rule. Engine speed (4.1 ms per s of
+audio) and peak memory (8.3 MB) are unchanged.
+
+### Limits
+
+- Crying recall stays low (3 of 44 FIT and 1 of 9 HELD-OUT adult clips through the phone
+  channel, 2 of 44 and 1 of 9 clean): the detector is tuned to almost never fire on speech. Real adult crying over the phone, recorded with
+  consent, is needed to go further.
+- The restricted-speech detector finds almost no whisper on these sets; a phone-band whisper
+  cue that does not rely on level is still to be designed.
+- Shouting from a cold start (FSD50K) is almost never found: every shout cue is relative to
+  the speaker's baseline, which a cold start learns from the shout itself.

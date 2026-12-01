@@ -62,12 +62,14 @@
 //! (research/laughing.md):
 //!
 //! - **rhythm**: a syllabic peak [`ModFeatures::syll_hz`] inside [`EventConfig::laugh_hz_lo`]
-//!   to [`EventConfig::laugh_hz_hi`] (3.5 to 7 Hz);
-//! - **strength**: [`ModFeatures::syll_strength`] high (0.5 gives 0.5);
+//!   to [`EventConfig::laugh_hz_hi`] (3 to 8 Hz);
+//! - **strength**: [`ModFeatures::syll_strength`] high (0.55 gives 0.5);
 //! - **regular**: [`ModFeatures::syll_regularity`] (a coefficient of variation, lower is
-//!   more regular) low (0.25 gives 0.5); it exists only with at least three syllables;
+//!   more regular) low (fitted: 1 up to 0.3, 0 from 0.55; laughs in the clean clips are less
+//!   metronomic than the 0.25 proposed in research); it exists only with at least three
+//!   syllables;
 //! - **voice**: the share of breathy or unvoiced (but not silent) frames over the last 300 ms
-//!   (aspiration phases, 0.3 gives 0.5), OR, weighted 0.8, f0 raised over the baseline.
+//!   (aspiration phases, 0.15 gives 0.5), OR, weighted 0.8, f0 raised over the baseline.
 //!
 //! `frame = min(rhythm, strength, regular, voice)`, then a fast smoother. A bout is the time
 //! the smoothed value spends above 0.5, with gaps shorter than [`EventConfig::laugh_merge_ms`]
@@ -77,22 +79,33 @@
 //!
 //! # Crying
 //!
-//! Per frame (research/crying.md):
+//! Per frame (research/crying.md; thresholds fitted on clean-licence clips, see
+//! docs/calibration.md):
 //!
 //! - **sob pattern**: bursts paced by breathing, [`ModFeatures::breath_hz`] present (0.3 to
 //!   1.5 Hz) with [`ModFeatures::breath_strength`] decent, AND at least
-//!   [`EventConfig::cry_min_bursts`] bursts of about 300 ms or more in the last 4 s;
-//! - **pitch**: f0 raised over the baseline (a 500 ms running mean over voiced frames; +3 st,
-//!   a ratio of about 1.2, gives 0.5). Frame-to-frame f0 instability (a jitter-like cue) is
-//!   not used: jitter and shimmer do not survive phone codecs (research/telephone-robustness.md),
-//!   jitter falls rather than rises under stress (Kappen et al. 2024), and the former
-//!   "unstable" branch changed no score on the clean or the phone evaluation sets;
+//!   [`EventConfig::cry_min_bursts`] bursts of about 300 ms or more in the last 4 s; held
+//!   (rising within 100 ms, decaying with [`EventConfig::cry_sob_release_ms`]) so that the
+//!   bursts and the voice cues need not fall on the same frames;
+//! - **pitch**: f0 raised (a 500 ms running mean over voiced frames) over a reference that is
+//!   the speaker's baseline median, or, when that baseline is itself high, the median of the
+//!   nearer population pitch prior ([`crate::baseline::PitchPrior`]) plus
+//!   [`EventConfig::cry_prior_st`]: a caller who cries from the first word has a baseline taken
+//!   from the crying voice and would show no rise over it. The rise counts only while f0 is
+//!   also high for the population ([`EventConfig::cry_abs_lo_st`] to
+//!   [`EventConfig::cry_abs_hi_st`] over the prior median): a rise inside the usual range of
+//!   speech (emphasis, a question) is not crying pitch. Frame-to-frame f0 instability (a
+//!   jitter-like cue) is not used: jitter and shimmer do not survive phone codecs
+//!   (research/telephone-robustness.md), jitter falls rather than rises under stress (Kappen
+//!   et al. 2024), and the former "unstable" branch changed no score on the clean or the phone
+//!   evaluation sets;
 //! - **aperiodic**: lower periodicity while voiced (low voicing probability or CPPS collapsed
 //!   relative to the baseline), as a 300 ms running mean over voiced frames;
 //! - **inhale**: the share of noisy, unvoiced, quieter frames over about 2 s (inhalations
 //!   between bursts).
 //!
-//! `fused = min(sob, max(min(pitch, aperiodic), 0.7 * min(inhale, max(pitch, aperiodic))))`.
+//! `fused = min(sob, max(min(pitch, aperiodic), w * pitch, 0.7 * min(inhale, max(pitch,
+//! aperiodic))))` with `w` = [`EventConfig::cry_pitch_weight`] (0 by default).
 //! A syllabic peak near 4 to 6 Hz with some strength moves evidence from crying to laughing,
 //! and a flattened spectrum at a raised level moves it to shouting: `fused` is capped by
 //! `1 - laugh_like` and `1 - shout_like`. The event starts when `fused` has been above
@@ -111,7 +124,7 @@
 //! release carries a single spike above 0.5 for about 200 ms. Laughing and crying use the bout and
 //! window rules above; inside an event their score is `0.5 + 0.5 * smoothed` (at least 0.55).
 
-use crate::baseline::SpeakerBaseline;
+use crate::baseline::{PitchPrior, SpeakerBaseline};
 use crate::frame::FrameFeatures;
 use crate::modulation::ModFeatures;
 
@@ -145,6 +158,8 @@ const F0_TRACK_MS: f32 = 500.0;
 const APERIODIC_TRACK_MS: f32 = 300.0;
 /// Time constant of the inhalation share, ms.
 const INHALE_TRACK_MS: f32 = 2000.0;
+/// Attack time constant of the held sob pattern, ms.
+const SOB_ATTACK_MS: f32 = 100.0;
 /// Laughing and crying scores inside an event never go below this.
 const EVENT_FLOOR: f32 = 0.55;
 /// Number of entries of [`EventDetector::last_reasons`].
@@ -200,6 +215,122 @@ pub struct EventScores {
     pub scream: f32,
     /// Possibly restricted speech: whispering or very hushed voice. Never read as calm.
     pub restricted: f32,
+}
+
+/// Everything the detectors read from one frame: the frame cues, the deviations from the
+/// speaker's baseline at that frame and the modulation cues of the same hop.
+///
+/// [`EventDetector::push_with`] builds it from a frame and a baseline
+/// ([`EventInput::new`]) and passes it to [`EventDetector::push_input`]; a calibration can
+/// record it (`trace`, with the `calib-trace` feature) and replay the detectors on it with
+/// other settings. A replay is exact as long as the baseline would have evolved the same way
+/// (the engine freezes the baseline while an event is active, so new settings that change the
+/// events also change later deviations a little).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the frame flags as the front end reports them"
+)]
+pub struct EventInput {
+    /// The frame is voiced.
+    pub voiced: bool,
+    /// The frame is a pause.
+    pub pause: bool,
+    /// Level, dBFS.
+    pub db: f32,
+    /// Voicing probability, 0 to 1.
+    pub voicing_p: f32,
+    /// f0, semitones re 100 Hz.
+    pub f0_st: Option<f32>,
+    /// Share of energy above 2 kHz.
+    pub hf_ratio: f32,
+    /// Spectral flatness.
+    pub flatness: f32,
+    /// The frame has a CPPS value.
+    pub has_cpps: bool,
+    /// The speaker's f0 baseline is warm.
+    pub warm: bool,
+    /// Level minus the baseline median, dB.
+    pub level: Option<f32>,
+    /// Robust z of the CPPS against the baseline.
+    pub cpps_z: Option<f32>,
+    /// f0 minus the baseline median, semitones.
+    pub f0_dev: Option<f32>,
+    /// Alpha ratio minus the baseline median, dB.
+    pub alpha_dev: Option<f32>,
+    /// Hammarberg index minus the baseline median, dB.
+    pub hammarberg_dev: Option<f32>,
+    /// Median of the speaker's f0 baseline once warm, semitones.
+    pub f0_base: Option<f32>,
+    /// Modulation cues of the same hop.
+    pub modf: Option<ModFeatures>,
+}
+
+impl EventInput {
+    /// The input of one frame against the speaker's baseline as it is now.
+    #[must_use]
+    pub fn new(
+        frame: &FrameFeatures,
+        modf: Option<&ModFeatures>,
+        baseline: &SpeakerBaseline,
+    ) -> Self {
+        let warm = baseline.is_warm();
+        Self {
+            voiced: frame.voiced,
+            pause: frame.pause,
+            db: frame.db,
+            voicing_p: frame.voicing_p,
+            f0_st: frame.f0_st,
+            hf_ratio: frame.hf_ratio,
+            flatness: frame.flatness,
+            has_cpps: frame.cpps.is_some(),
+            warm,
+            level: baseline.db.diff(frame.db),
+            cpps_z: frame.cpps.and_then(|c| baseline.cpps.z(c)),
+            f0_dev: frame.f0_st.and_then(|st| baseline.f0_st.diff(st)),
+            alpha_dev: baseline.alpha.diff(frame.alpha),
+            hammarberg_dev: baseline.hammarberg.diff(frame.hammarberg),
+            f0_base: baseline.f0_st.median().filter(|_| baseline.f0_st.is_warm()),
+            modf: modf.copied(),
+        }
+    }
+}
+
+/// Recording of the [`EventInput`] of every frame on this thread, for the calibration tooling
+/// (`magpie-cli calib events-dump`), which replays the detectors with other settings. Compiled
+/// only with the `calib-trace` feature and off until [`trace::start`] is called.
+#[cfg(feature = "calib-trace")]
+pub mod trace {
+    use super::EventInput;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static ON: Cell<bool> = const { Cell::new(false) };
+        static BUF: RefCell<Vec<EventInput>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Starts recording on this thread (and drops anything recorded before).
+    pub fn start() {
+        BUF.with(|b| b.borrow_mut().clear());
+        ON.with(|on| on.set(true));
+    }
+
+    /// Stops recording on this thread and drops what was recorded.
+    pub fn stop() {
+        ON.with(|on| on.set(false));
+        BUF.with(|b| b.borrow_mut().clear());
+    }
+
+    /// Takes the inputs recorded since the last call (oldest first).
+    pub fn take() -> Vec<EventInput> {
+        BUF.with(|b| std::mem::take(&mut *b.borrow_mut()))
+    }
+
+    pub(super) fn record(input: &EventInput) {
+        if ON.with(Cell::get) {
+            BUF.with(|b| b.borrow_mut().push(*input));
+        }
+    }
 }
 
 /// Settings of the event detectors. Pitch values are semitones, levels and ratios dB, times
@@ -325,10 +456,34 @@ pub struct EventConfig {
     pub cry_attack_ms: f32,
     /// Cry smoother release time constant.
     pub cry_release_ms: f32,
+    /// Cry: reference of the pitch rise when the speaker's baseline itself is high, semitones
+    /// over the median of the nearer population pitch prior ([`crate::baseline::PitchPrior`]).
+    /// The rise is measured from the lower of the speaker's baseline median and this value, so
+    /// a caller who cries from the first word (whose baseline is the crying voice) still shows
+    /// a rise. Infinite: the speaker's baseline only.
+    pub cry_prior_st: f32,
+    /// Cry: release time constant of the sob pattern (it rises within about 100 ms and decays
+    /// with this), so that the paced bursts and the voice cues need not coincide frame by
+    /// frame. At most one hop: the frame's own sob pattern.
+    pub cry_sob_release_ms: f32,
+    /// Cry: f0 over the median of the nearer population pitch prior (a 500 ms running mean
+    /// over voiced frames) where the absolute pitch membership leaves 0, semitones. Crying is
+    /// high for the population as well as for the speaker; a rise that stays inside the
+    /// usual range of the population (emphasis, a question) is not enough.
+    pub cry_abs_lo_st: f32,
+    /// Cry: where the absolute pitch membership reaches 1. Not finite (or a non-finite
+    /// [`EventConfig::cry_abs_lo_st`]): no absolute condition.
+    pub cry_abs_hi_st: f32,
+    /// Cry: weight of the pitch cues alone in the voice evidence (crying can stay harmonic,
+    /// research/crying.md: "pronounced harmonic structure"); 0: pitch counts only together
+    /// with lower periodicity or inhalations.
+    pub cry_pitch_weight: f32,
 }
 
 impl EventConfig {
-    /// The module defaults (thresholds are proposals from `research/`, not yet validated).
+    /// The module defaults: proposals from `research/`; the crying and laughing thresholds
+    /// were fitted on clean-licence clips under a phone-channel simulation
+    /// (docs/calibration.md, "Vocal events"). Not validated on real calls.
     pub const DEFAULT: EventConfig = EventConfig {
         shout_f0_lo_st: 4.0,
         shout_f0_hi_st: 9.0,
@@ -358,14 +513,14 @@ impl EventConfig {
         scream_enter_ms: 300.0,
         scream_rough_lo: 0.1,
         scream_rough_hi: 0.25,
-        laugh_hz_lo: 3.5,
-        laugh_hz_hi: 7.0,
-        laugh_strength_lo: 0.4,
+        laugh_hz_lo: 3.0,
+        laugh_hz_hi: 8.0,
+        laugh_strength_lo: 0.5,
         laugh_strength_hi: 0.6,
-        laugh_cv_lo: 0.15,
-        laugh_cv_hi: 0.35,
-        laugh_breathy_lo: 0.2,
-        laugh_breathy_hi: 0.4,
+        laugh_cv_lo: 0.3,
+        laugh_cv_hi: 0.55,
+        laugh_breathy_lo: 0.1,
+        laugh_breathy_hi: 0.2,
         laugh_f0_lo_st: 3.0,
         laugh_f0_hi_st: 6.0,
         laugh_attack_ms: 80.0,
@@ -374,13 +529,13 @@ impl EventConfig {
         laugh_min_syllables: 3.0,
         laugh_merge_ms: 500.0,
         laugh_exit_ms: 700.0,
-        cry_breath_strength_lo: 0.2,
-        cry_breath_strength_hi: 0.4,
-        cry_min_bursts: 2.0,
+        cry_breath_strength_lo: 0.15,
+        cry_breath_strength_hi: 0.25,
+        cry_min_bursts: 1.0,
         cry_burst_lo_ms: 200.0,
-        cry_burst_hi_ms: 300.0,
-        cry_f0_lo_st: 1.5,
-        cry_f0_hi_st: 4.5,
+        cry_burst_hi_ms: 400.0,
+        cry_f0_lo_st: 0.0,
+        cry_f0_hi_st: 6.0,
         cry_enter: 0.6,
         cry_exit: 0.4,
         cry_enter_ms: 2000.0,
@@ -388,6 +543,11 @@ impl EventConfig {
         cry_min_ms: 2000.0,
         cry_attack_ms: 300.0,
         cry_release_ms: 1500.0,
+        cry_prior_st: 1.0,
+        cry_sob_release_ms: 1000.0,
+        cry_abs_lo_st: 6.0,
+        cry_abs_hi_st: 8.0,
+        cry_pitch_weight: 0.0,
     };
 }
 
@@ -725,6 +885,12 @@ pub struct EventDetector {
     rough_mean: RunningMean,
     /// f0 rise over the baseline median, running mean over voiced frames.
     f0_rise: RunningMean,
+    /// f0 rise over the crying reference ([`EventConfig::cry_prior_st`]), running mean.
+    cry_f0_rise: RunningMean,
+    /// f0 over the nearer population prior median, running mean over voiced frames.
+    cry_f0_abs: RunningMean,
+    /// Held sob pattern ([`EventConfig::cry_sob_release_ms`]).
+    sob_hold: Smooth,
     f0_k: f32,
     /// Lower-periodicity membership, running mean over voiced frames.
     aperiodic: RunningMean,
@@ -772,6 +938,9 @@ impl EventDetector {
             flat_mean: RunningMean::default(),
             rough_mean: RunningMean::default(),
             f0_rise: RunningMean::default(),
+            cry_f0_rise: RunningMean::default(),
+            cry_f0_abs: RunningMean::default(),
+            sob_hold: Smooth::new(SOB_ATTACK_MS, cfg.cry_sob_release_ms),
             f0_k: coef(F0_TRACK_MS),
             aperiodic: RunningMean::default(),
             aperiodic_k: coef(APERIODIC_TRACK_MS),
@@ -802,35 +971,38 @@ impl EventDetector {
         modf: Option<&ModFeatures>,
         baseline: &SpeakerBaseline,
     ) -> EventScores {
-        let warm = baseline.is_warm();
-        let level = baseline.db.diff(frame.db);
-        let cpps_z = frame.cpps.and_then(|c| baseline.cpps.z(c));
-        let hf_rise = self.hf_mean.rise(frame.hf_ratio);
-        let flat_rise = self.flat_mean.rise(frame.flatness);
+        let input = EventInput::new(frame, modf, baseline);
+        #[cfg(feature = "calib-trace")]
+        trace::record(&input);
+        self.push_input(&input)
+    }
+
+    /// Steps the detectors with a prepared [`EventInput`] (what [`EventDetector::push_with`]
+    /// does after building it). Returns the current scores.
+    pub fn push_input(&mut self, x: &EventInput) -> EventScores {
+        let modf = x.modf.as_ref();
+        let hf_rise = self.hf_mean.rise(x.hf_ratio);
+        let flat_rise = self.flat_mean.rise(x.flatness);
         let rough_rise = modf.and_then(|m| self.rough_mean.rise(m.roughness));
 
-        let shout_core = self.shout_frame(frame, baseline, warm, level, hf_rise);
-        let restricted_frame = self.restricted_frame(frame, warm, level);
+        let shout_core = self.shout_frame(x, hf_rise);
+        let restricted_frame = self.restricted_frame(x);
         let scream_core = self.scream_frame(
-            frame,
-            baseline,
+            x,
             ScreamCues {
-                warm,
-                level,
-                cpps_z,
-                hf_rise,
-                flat_rise,
-                rough_rise,
+                hf: hf_rise,
+                flat: flat_rise,
+                rough: rough_rise,
             },
         );
 
-        self.track(frame, baseline, warm, level, cpps_z);
+        self.track(x);
         let laugh_core = self.laugh_frame(modf);
-        let cry_core = self.cry_frame(frame, modf, level);
+        let cry_core = self.cry_frame(x);
 
-        if frame.voiced && shout_core < QUIET_CORE && scream_core < QUIET_CORE {
-            self.hf_mean.push(frame.hf_ratio, self.mean_k);
-            self.flat_mean.push(frame.flatness, self.mean_k);
+        if x.voiced && shout_core < QUIET_CORE && scream_core < QUIET_CORE {
+            self.hf_mean.push(x.hf_ratio, self.mean_k);
+            self.flat_mean.push(x.flatness, self.mean_k);
             if let Some(m) = modf
                 && laugh_core < QUIET_CORE
                 && cry_core < QUIET_CORE
@@ -865,28 +1037,21 @@ impl EventDetector {
     }
 
     /// Frame score of shouting (before persistence).
-    fn shout_frame(
-        &mut self,
-        f: &FrameFeatures,
-        base: &SpeakerBaseline,
-        warm: bool,
-        level: Option<f32>,
-        hf_rise: Option<f32>,
-    ) -> f32 {
+    fn shout_frame(&mut self, f: &EventInput, hf_rise: Option<f32>) -> f32 {
         let cfg = self.cfg;
         let mut pitch = 0.0f32;
         let mut spectral = 0.0f32;
         let mut periodic = 0.0f32;
         let mut loud = 0.0f32;
         let mut raw = 0.0f32;
-        if warm && f.voiced && !f.pause {
-            if let Some(d) = f.f0_st.and_then(|st| base.f0_st.diff(st)) {
+        if f.warm && f.voiced && !f.pause {
+            if let Some(d) = f.f0_dev {
                 pitch = ramp_up(d, cfg.shout_f0_lo_st, cfg.shout_f0_hi_st);
             }
-            let alpha = base.alpha.diff(f.alpha).map_or(0.0, |d| {
+            let alpha = f.alpha_dev.map_or(0.0, |d| {
                 ramp_up(-d, cfg.shout_alpha_lo_db, cfg.shout_alpha_hi_db)
             });
-            let hammarberg = base.hammarberg.diff(f.hammarberg).map_or(0.0, |d| {
+            let hammarberg = f.hammarberg_dev.map_or(0.0, |d| {
                 ramp_up(-d, cfg.shout_hammarberg_lo_db, cfg.shout_hammarberg_hi_db)
             });
             let hf = hf_rise.map_or(0.0, |d| ramp_up(d, cfg.shout_hf_lo, cfg.shout_hf_hi));
@@ -894,7 +1059,7 @@ impl EventDetector {
             // CPPS is not used here: it falls with rising f0 (fewer harmonics per band), so a
             // real shout an octave up would read as a collapsed voice. Voicing suffices.
             periodic = ramp_up(f.voicing_p, 0.6, 0.75);
-            loud = level.map_or(0.0, |d| ramp_up(d, 0.0, 6.0));
+            loud = f.level.map_or(0.0, |d| ramp_up(d, 0.0, 6.0));
             raw = pitch.min(spectral).min(periodic) * (0.85 + 0.15 * loud);
         }
         self.reasons[0].1 = pitch;
@@ -906,18 +1071,20 @@ impl EventDetector {
     }
 
     /// Whisper-like membership of one frame (before the window).
-    fn restricted_frame(&mut self, f: &FrameFeatures, warm: bool, level: Option<f32>) -> f32 {
+    fn restricted_frame(&mut self, f: &EventInput) -> f32 {
         let cfg = self.cfg;
         let mut unvoiced = 0.0f32;
         let mut flat = 0.0f32;
         let mut quiet = 0.0f32;
         let mut w = 0.0f32;
         let speech_like = !f.pause && f.db.is_finite() && f.db > cfg.restricted_floor_db;
-        if speech_like && !f.voiced && f.cpps.is_none() {
+        if speech_like && !f.voiced && !f.has_cpps {
             unvoiced = ramp_down(f.voicing_p, 0.3, 0.6);
             flat = ramp_up(f.flatness, cfg.restricted_flat_lo, cfg.restricted_flat_hi);
-            if warm {
-                quiet = level.map_or(0.0, |d| ramp_down(d, -cfg.restricted_quiet_db, 0.0));
+            if f.warm {
+                quiet = f
+                    .level
+                    .map_or(0.0, |d| ramp_down(d, -cfg.restricted_quiet_db, 0.0));
                 w = unvoiced.min(flat).min(quiet);
             } else {
                 w = unvoiced.min(flat).min(cfg.restricted_cold_cap);
@@ -966,7 +1133,7 @@ impl EventDetector {
     }
 
     /// Frame score of screaming (before persistence).
-    fn scream_frame(&mut self, f: &FrameFeatures, base: &SpeakerBaseline, cues: ScreamCues) -> f32 {
+    fn scream_frame(&mut self, f: &EventInput, cues: ScreamCues) -> f32 {
         let cfg = self.cfg;
         // Pitch evidence comes from this frame's own f0 only. Carrying it over frames without
         // f0 (a 100 ms hold, or a median over the last 300 ms) let the high pitch of one word
@@ -978,25 +1145,25 @@ impl EventDetector {
             // more than an octave over the baseline). No paper gives an absolute scream f0,
             // and a raised female voice reaches 400 to 500 Hz, so the absolute path only
             // stands in while there is no baseline yet. `diff` is `None` until then.
-            pitch = match base.f0_st.diff(st) {
+            pitch = match f.f0_dev {
                 Some(d) => ramp_up(d, cfg.scream_rel_lo_st, cfg.scream_rel_hi_st),
                 None => ramp_up(st, cfg.scream_abs_lo_st, cfg.scream_abs_hi_st),
             };
         }
 
         let barely_periodic = ramp_down(f.voicing_p, 0.65, 0.8);
-        let cpps_low = cues.cpps_z.map_or(0.0, |z| ramp_down(z, -3.0, -1.5));
+        let cpps_low = f.cpps_z.map_or(0.0, |z| ramp_down(z, -3.0, -1.5));
         let jump = cues
-            .flat_rise
+            .flat
             .map_or(0.0, |d| ramp_up(d, 0.1, 0.25))
-            .max(cues.hf_rise.map_or(0.0, |d| ramp_up(d, 0.1, 0.25)));
+            .max(cues.hf.map_or(0.0, |d| ramp_up(d, 0.1, 0.25)));
         // Roughness counts only on frames with some periodic energy: broadband noise is rough
         // too. Without modulation features `rough_rise` is `None` and this is 0.
         let rough = if f.pause {
             0.0
         } else {
             let (lo, hi) = (cfg.scream_rough_lo, cfg.scream_rough_hi);
-            cues.rough_rise.map_or(0.0, |d| ramp_up(d, lo, hi))
+            cues.rough.map_or(0.0, |d| ramp_up(d, lo, hi))
         };
         // Every form of irregular phonation needs the same frame to still carry some periodic
         // energy (the gate of the roughness cue): an unvoiced consonant or a breath between
@@ -1016,8 +1183,8 @@ impl EventDetector {
 
         let loud = if f.pause || !f.db.is_finite() || f.db <= cfg.restricted_floor_db {
             0.0
-        } else if cues.warm {
-            cues.level.map_or(0.0, |d| ramp_up(d, -10.0, -4.0))
+        } else if f.warm {
+            f.level.map_or(0.0, |d| ramp_up(d, -10.0, -4.0))
         } else {
             1.0
         };
@@ -1032,35 +1199,34 @@ impl EventDetector {
 
     /// Updates the short trackers used by laughing and crying (every frame, with or without
     /// modulation features; they do not affect the other detectors).
-    fn track(
-        &mut self,
-        f: &FrameFeatures,
-        base: &SpeakerBaseline,
-        warm: bool,
-        level: Option<f32>,
-        cpps_z: Option<f32>,
-    ) {
+    fn track(&mut self, f: &EventInput) {
         let cfg = self.cfg;
-        if let Some(d) = f
-            .f0_st
-            .filter(|_| f.voiced)
-            .and_then(|st| base.f0_st.diff(st))
-        {
+        if let Some(d) = f.f0_dev.filter(|_| f.voiced) {
             self.f0_rise.push(d, self.f0_k);
+        }
+        if let (Some(st), Some(base), Some(d)) = (f.f0_st.filter(|_| f.voiced), f.f0_base, f.f0_dev)
+        {
+            // The rise over the lower of the baseline and the prior reference (the baseline's
+            // own deviation when that is the lower one, so an infinite offset changes nothing).
+            let prior = PitchPrior::nearest(base).median_st;
+            let anchor = prior + cfg.cry_prior_st;
+            let rise = if anchor < base { st - anchor } else { d };
+            self.cry_f0_rise.push(rise, self.f0_k);
+            self.cry_f0_abs.push(st - prior, self.f0_k);
         }
 
         if f.voiced {
             let low_voicing = ramp_down(f.voicing_p, 0.65, 0.85);
-            let cpps_low = cpps_z.map_or(0.0, |z| ramp_down(z, -3.0, -1.5));
+            let cpps_low = f.cpps_z.map_or(0.0, |z| ramp_down(z, -3.0, -1.5));
             self.aperiodic
                 .push(low_voicing.max(cpps_low), self.aperiodic_k);
         }
 
         let audible = !f.pause && f.db.is_finite() && f.db > cfg.restricted_floor_db;
-        let noisy_gap = audible && !f.voiced && f.cpps.is_none();
+        let noisy_gap = audible && !f.voiced && !f.has_cpps;
         let inhale = if noisy_gap {
-            let quiet = if warm {
-                level.map_or(0.0, |d| ramp_down(d, -6.0, -2.0))
+            let quiet = if f.warm {
+                f.level.map_or(0.0, |d| ramp_down(d, -6.0, -2.0))
             } else {
                 1.0
             };
@@ -1125,12 +1291,7 @@ impl EventDetector {
     }
 
     /// Frame score of crying (before the window rules); 0 without modulation features.
-    fn cry_frame(
-        &mut self,
-        f: &FrameFeatures,
-        modf: Option<&ModFeatures>,
-        level: Option<f32>,
-    ) -> f32 {
+    fn cry_frame(&mut self, f: &EventInput) -> f32 {
         let cfg = self.cfg;
         let mut sob = 0.0f32;
         let mut pitch = 0.0f32;
@@ -1139,7 +1300,7 @@ impl EventDetector {
         let mut laugh_like = 0.0f32;
         let mut shout_like = 0.0f32;
         let mut raw = 0.0f32;
-        if let Some(m) = modf {
+        if let Some(m) = f.modf.as_ref() {
             let paced = m
                 .breath_hz
                 .map_or(0.0, |hz| band(hz, 0.25, 0.3, 1.5, 1.6))
@@ -1159,9 +1320,16 @@ impl EventDetector {
                 cfg.cry_burst_hi_ms,
             ));
             sob = paced.min(bursts);
+            if cfg.cry_sob_release_ms > HOP_MS {
+                sob = self.sob_hold.step(sob);
+            }
 
-            if self.f0_rise.count > 0 {
-                pitch = ramp_up(self.f0_rise.mean, cfg.cry_f0_lo_st, cfg.cry_f0_hi_st);
+            if self.cry_f0_rise.count > 0 {
+                pitch = ramp_up(self.cry_f0_rise.mean, cfg.cry_f0_lo_st, cfg.cry_f0_hi_st);
+                if cfg.cry_abs_hi_st.is_finite() && cfg.cry_abs_lo_st.is_finite() {
+                    let abs = ramp_up(self.cry_f0_abs.mean, cfg.cry_abs_lo_st, cfg.cry_abs_hi_st);
+                    pitch = pitch.min(abs);
+                }
             }
             if self.aperiodic.count > 0 {
                 aperiodic = self.aperiodic.mean.clamp(0.0, 1.0);
@@ -1176,11 +1344,11 @@ impl EventDetector {
             // A flattened spectrum at a raised level is shouting (`shout.spectral` of this
             // frame, already computed; 0 on unvoiced frames and before the warm-up).
             if f.voiced {
-                let raised = level.map_or(0.0, |d| ramp_up(d, 3.0, 8.0));
+                let raised = f.level.map_or(0.0, |d| ramp_up(d, 3.0, 8.0));
                 shout_like = self.reasons[1].1.min(raised);
             }
 
-            let voice = pitch.min(aperiodic);
+            let voice = pitch.min(aperiodic).max(cfg.cry_pitch_weight * pitch);
             let breaths = 0.7 * inhale.min(pitch.max(aperiodic));
             raw = sob
                 .min(voice.max(breaths))
@@ -1202,10 +1370,10 @@ impl EventDetector {
 /// Cues shared by the scream frame score, computed once per frame.
 #[derive(Debug, Clone, Copy)]
 struct ScreamCues {
-    warm: bool,
-    level: Option<f32>,
-    cpps_z: Option<f32>,
-    hf_rise: Option<f32>,
-    flat_rise: Option<f32>,
-    rough_rise: Option<f32>,
+    /// Rise of the high-band share over its running mean.
+    hf: Option<f32>,
+    /// Rise of the flatness over its running mean.
+    flat: Option<f32>,
+    /// Rise of the roughness over the speaker's running level.
+    rough: Option<f32>,
 }
