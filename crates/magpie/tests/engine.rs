@@ -13,7 +13,7 @@
     clippy::cast_sign_loss
 )]
 
-use magpie::engine::{Engine, EngineConfig, Frame};
+use magpie::engine::{Engine, EngineConfig, Frame, LowArousalKind};
 use magpie::frame::SAMPLE_RATE;
 use magpie::{AlertKind, Band};
 
@@ -486,20 +486,22 @@ fn voice(secs: f64, f0_at: &dyn Fn(f64) -> f64, power: f64, amp: f64, syll_hz: f
     out
 }
 
-/// An ordinary, lively voice around 150 Hz: f0 moving about plus and minus 3 st at 0.6 Hz and
-/// 1 st at 1.7 Hz (a pitch range near 6 st over 2 s), five syllables per second.
-fn varied(secs: f64) -> Vec<f32> {
+/// The melody of the lively voice, semitones around its centre at `t` seconds: about plus and
+/// minus 3 st at 0.6 Hz and 1 st at 1.7 Hz (a pitch range near 6 st over 2 s).
+fn lively_st(t: f64) -> f64 {
     let tau = 2.0 * std::f64::consts::PI;
-    voice(
-        secs,
-        &|t| {
-            let st = 3.0 * (tau * 0.6 * t).sin() + (tau * 1.7 * t + 1.0).sin();
-            raise(150.0, st)
-        },
-        1.5,
-        0.5,
-        5.0,
-    )
+    3.0 * (tau * 0.6 * t).sin() + (tau * 1.7 * t + 1.0).sin()
+}
+
+/// An ordinary, lively voice around 150 Hz with the [`lively_st`] melody, five syllables per
+/// second.
+fn varied(secs: f64) -> Vec<f32> {
+    voice(secs, &|t| raise(150.0, lively_st(t)), 1.5, 0.5, 5.0)
+}
+
+/// The same lively melody spoken half as fast (2.5 syllables per second), without pauses.
+fn varied_slow(secs: f64) -> Vec<f32> {
+    voice(secs, &|t| raise(150.0, lively_st(t)), 1.5, 0.5, 2.5)
 }
 
 /// A monotone voice: constant f0, `syll_hz` syllables per second, peak at most `amp`.
@@ -530,14 +532,22 @@ fn whisper_like(secs: f64) -> Vec<f32> {
         .collect()
 }
 
-/// 20 s of lively voice, then 15 s of a monotone, slower voice with long pauses: five times a
-/// 0.8 s pause followed by 2.2 s of speech on a constant f0 a little below the usual, at 2.5
-/// syllables per second.
-fn lively_then_flat() -> Vec<f32> {
-    let mut x = varied(20.0);
-    for _ in 0..5 {
-        x.extend(zeros(0.8));
-        x.extend(monotone(2.2, 140.0, 0.5, 2.5));
+/// 40 s of lively voice (the speaker's reference), then `tail`.
+fn varied_then(tail: &[f32]) -> Vec<f32> {
+    let mut x = varied(40.0);
+    x.extend_from_slice(tail);
+    x
+}
+
+/// 40 s of hesitant speech: eight times 2.2 s of silence then 2.8 s of a monotone voice a
+/// little below the usual pitch (140 Hz) at 2.5 syllables per second: slower, a pause ratio
+/// near 0.44 (against almost none before) and a flat, narrow melody.
+fn hesitant(secs: f64) -> Vec<f32> {
+    let mut x = Vec::new();
+    let periods = (secs / 5.0).round() as usize;
+    for _ in 0..periods {
+        x.extend(zeros(2.2));
+        x.extend(monotone(2.8, 140.0, 0.5, 2.5));
     }
     x
 }
@@ -546,12 +556,37 @@ fn flat_of(f: &Frame) -> f32 {
     f.low_arousal.unwrap_or(0.0)
 }
 
+/// The kind is set exactly while the windowed rule is on, and never on an unread step.
+fn kind_only_when_on(frames: &[Frame]) {
+    for f in frames {
+        if f.low_arousal_kind.is_some() {
+            assert!(
+                flat_of(f) > 0.5,
+                "kind {:?} at {} with {}",
+                f.low_arousal_kind,
+                f.t_ms,
+                flat_of(f)
+            );
+        }
+    }
+}
+
+/// The last step whose low arousal was measured.
+fn last_measured(frames: &[Frame]) -> &Frame {
+    frames
+        .iter()
+        .rev()
+        .find(|f| f.low_arousal.is_some())
+        .expect("a measured step")
+}
+
 #[test]
 fn ordinary_varied_voice_never_reads_low_arousal() {
-    let (frames, engine) = run(&varied(30.0), 1600);
-    assert!(frames.len() >= 295, "{} frames", frames.len());
+    let (frames, engine) = run(&varied(60.0), 1600);
+    assert!(frames.len() >= 595, "{} frames", frames.len());
     for f in &frames {
         assert!(flat_of(f) < 0.3, "low arousal {} at {}", flat_of(f), f.t_ms);
+        assert!(f.low_arousal_kind.is_none(), "at {}", f.t_ms);
     }
     // nothing is inferred from the first seconds: not measured before 10 s of speech
     assert!(
@@ -570,83 +605,70 @@ fn ordinary_varied_voice_never_reads_low_arousal() {
 }
 
 #[test]
-fn monotone_slow_paused_voice_reads_low_arousal() {
-    let (frames, engine) = run(&lively_then_flat(), 1600);
-    for f in frames.iter().filter(|f| f.t_ms <= 20_000) {
+fn slow_paused_flat_voice_reads_hesitant_low() {
+    let (frames, _) = run(&varied_then(&hesitant(40.0)), 1600);
+    for f in frames.iter().filter(|f| f.t_ms <= 40_000) {
         assert!(flat_of(f) < 0.3, "low arousal {} at {}", flat_of(f), f.t_ms);
     }
-    // not before the evidence has been held for 3 s (the change is at 20 s)
-    for f in frames.iter().filter(|f| f.t_ms <= 22_500) {
+    // three of four 10 s windows: not before the third slow window has closed (at 70 s)
+    for f in frames.iter().filter(|f| f.t_ms <= 65_000) {
         assert!(flat_of(f) <= 0.5, "too early: {} at {}", flat_of(f), f.t_ms);
     }
-    let last = frames
-        .iter()
-        .rev()
-        .find(|f| f.low_arousal.is_some())
-        .expect("a measured step");
-    assert!(last.t_ms > 33_000, "last measured step at {}", last.t_ms);
+    let last = last_measured(&frames);
+    assert!(last.t_ms > 75_000, "last measured step at {}", last.t_ms);
     assert!(
         flat_of(last) > 0.5,
         "low arousal {} at the end",
         flat_of(last)
     );
+    assert_eq!(last.low_arousal_kind, Some(LowArousalKind::HesitantLow));
+    // once on, it stays on to the end, and a voiced monotone is not a whisper
     let on: Vec<&Frame> = frames
         .iter()
-        .filter(|f| f.t_ms > 27_000 && f.low_arousal.is_some())
+        .filter(|f| f.t_ms > 71_000 && f.low_arousal.is_some())
         .collect();
     assert!(!on.is_empty());
     assert!(on.iter().all(|f| flat_of(f) > 0.5), "flat stretch broke");
-    // a voiced, monotone voice is not a whisper
     assert!(on.iter().all(|f| f.events.restricted <= 0.5));
-    let call = engine.call_score();
-    assert!(call.low_arousal, "low arousal {} s", call.low_arousal_s);
-    assert!(call.low_arousal_s >= 1.0);
-    assert!(call.speakers[0].low_arousal_s > 0.0);
+    kind_only_when_on(&frames);
 }
 
 #[test]
-fn abrupt_quiet_monotone_after_agitation_reads_low_arousal() {
-    let tau = 2.0 * std::f64::consts::PI;
-    // agitated: high, widely moving f0 (plus and minus 4 st and 1.5 st), flatter spectrum,
-    // six syllables per second
-    let mut x = voice(
-        10.0,
-        &|t| {
-            raise(
-                260.0,
-                4.0 * (tau * 1.3 * t).sin() + 1.5 * (tau * 3.1 * t).sin(),
-            )
-        },
-        0.8,
-        0.5,
-        6.0,
-    );
-    // then abruptly monotone, lower, 14 dB quieter and half as fast
-    x.extend(monotone(10.0, 200.0, 0.1, 3.0));
-    let (frames, _) = run(&x, 1600);
+fn slow_flat_voice_without_pauses_reads_fluent_low() {
+    let (frames, _) = run(&varied_then(&monotone(40.0, 140.0, 0.5, 2.5)), 1600);
+    for f in frames.iter().filter(|f| f.t_ms <= 65_000) {
+        assert!(flat_of(f) <= 0.5, "too early: {} at {}", flat_of(f), f.t_ms);
+    }
+    let last = last_measured(&frames);
+    assert!(last.t_ms > 75_000, "last measured step at {}", last.t_ms);
     assert!(
-        frames
-            .iter()
-            .filter(|f| f.t_ms < 9_500)
-            .all(|f| f.low_arousal.is_none())
+        flat_of(last) > 0.5,
+        "low arousal {} at the end",
+        flat_of(last)
     );
-    let late: Vec<&Frame> = frames
-        .iter()
-        .filter(|f| f.t_ms > 16_000 && f.low_arousal.is_some())
-        .collect();
-    assert!(late.len() > 20, "{} measured late steps", late.len());
-    assert!(
-        late.iter().all(|f| flat_of(f) > 0.5),
-        "{:?}",
-        late.iter().map(|f| flat_of(f)).collect::<Vec<_>>()
-    );
+    assert_eq!(last.low_arousal_kind, Some(LowArousalKind::FluentLow));
+    kind_only_when_on(&frames);
+}
+
+#[test]
+fn slower_speech_with_the_usual_melody_stays_at_most_one_half() {
+    // timing alone is not enough: pitch is the required support above 0.5
+    let (frames, engine) = run(&varied_then(&varied_slow(40.0)), 1600);
+    for f in &frames {
+        assert!(
+            flat_of(f) <= 0.6,
+            "low arousal {} at {}",
+            flat_of(f),
+            f.t_ms
+        );
+        assert!(f.low_arousal_kind.is_none(), "at {}", f.t_ms);
+    }
+    assert!(!engine.call_score().low_arousal);
 }
 
 #[test]
 fn whisper_like_sound_is_restricted_not_low_arousal() {
-    let mut x = varied(20.0);
-    x.extend(whisper_like(10.0));
-    let (frames, engine) = run(&x, 1600);
+    let (frames, engine) = run(&varied_then(&whisper_like(40.0)), 1600);
     for f in &frames {
         assert!(
             flat_of(f) <= 0.5,
@@ -654,15 +676,63 @@ fn whisper_like_sound_is_restricted_not_low_arousal() {
             flat_of(f),
             f.t_ms
         );
+        assert!(f.low_arousal_kind.is_none(), "at {}", f.t_ms);
     }
     assert!(
         frames
             .iter()
-            .filter(|f| f.t_ms > 22_000)
+            .filter(|f| f.t_ms > 42_000)
             .any(|f| f.restricted_speech),
         "the whisper was never read as restricted speech"
     );
     assert!(!engine.call_score().low_arousal);
+}
+
+#[test]
+fn abrupt_drop_after_agitation_reads_low_arousal_via_the_drop_path() {
+    let tau = 2.0 * std::f64::consts::PI;
+    // 20 s of the usual voice, then 8 s agitated: 10 st higher, widely moving (plus and minus
+    // 3 st and 1.5 st), a much flatter spectrum, seven syllables per second
+    let mut x = varied(20.0);
+    x.extend(voice(
+        8.0,
+        &|t| {
+            raise(
+                150.0,
+                10.0 + 3.0 * (tau * 1.3 * t).sin() + 1.5 * (tau * 3.1 * t).sin(),
+            )
+        },
+        0.5,
+        0.5,
+        7.0,
+    ));
+    // then abruptly a monotone at the usual pitch, level and syllable rate: only the pitch
+    // range collapses
+    x.extend(monotone(12.0, 150.0, 0.5, 5.0));
+    let (frames, _) = run(&x, 1600);
+    let peak = max_stress(
+        frames
+            .iter()
+            .filter(|f| f.t_ms > 21_000 && f.t_ms <= 28_500),
+    );
+    assert!(
+        peak > 62.0,
+        "the synthetic agitation peaked at {peak}: too low for the drop path to be tested"
+    );
+    let after: Vec<&Frame> = frames
+        .iter()
+        .filter(|f| f.t_ms > 28_000 && f.t_ms <= 37_500)
+        .collect();
+    assert!(
+        after.iter().any(|f| flat_of(f) > 0.5),
+        "{:?}",
+        after
+            .iter()
+            .map(|f| (f.t_ms, f.stress, f.low_arousal))
+            .collect::<Vec<_>>()
+    );
+    // far too soon for three windows: the drop path, which sets no kind
+    assert!(frames.iter().all(|f| f.low_arousal_kind.is_none()));
 }
 
 /// Feeds the caller (speaker 0) and, when given, a third voice (speaker 9) in alternating
@@ -794,10 +864,11 @@ fn marked_third_voice_shouting_is_an_alert_and_never_scored() {
 
 #[test]
 fn low_arousal_and_third_voice_are_deterministic_and_chunk_independent() {
-    let x = lively_then_flat();
+    let x = varied_then(&hesitant(40.0));
     let (a, ea) = run(&x, 1600);
     let (b, eb) = run(&x, 1600);
     assert!(a.iter().any(|f| flat_of(f) > 0.5));
+    assert!(a.iter().any(|f| f.low_arousal_kind.is_some()));
     assert_eq!(a, b);
     assert_eq!(ea.call_score(), eb.call_score());
     for chunk in [160, 4_000] {

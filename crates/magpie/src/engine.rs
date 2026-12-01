@@ -135,56 +135,115 @@
 //! Quiet, flat or frozen speech is not calm in this population (tonic immobility and
 //! dissociation can present as a calm or flat voice, research/distress-scoring-psychology.md,
 //! proposal 3), so each read step also carries a score `flat`, 0 to 1, reported in
-//! [`Frame::low_arousal`] and fed to [`Reading::flat`] (on above 0.5). It is relative to the
-//! SAME speaker's earlier speech in this call and fully deterministic. The rule is a first
-//! engineering default, to be calibrated; the thresholds below are not measured values.
+//! [`Frame::low_arousal`] and fed to [`Reading::flat`] (on above 0.5), with a hint of its kind
+//! in [`Frame::low_arousal_kind`]. It is relative to the SAME speaker's earlier speech in this
+//! call (never a population norm) and fully deterministic. It means "this speaker now sounds
+//! slower or more hesitant, and flatter, than earlier in the call"; it never means calm, safe,
+//! depressed or dissociated.
 //!
-//! Memberships (piecewise linear, `ramp_down(x, a, b)` is 1 at or below `a` and 0 at or above
-//! `b`, `ramp_up` the mirror):
+//! The rule follows research/flat-affect-dissociation.md: **timing first, pitch as support**.
+//! The most replicated low-arousal markers are timing markers (spoken-time proportion, rate
+//! and pauses, Hedges g -0.75 to -1.89, against g -0.55 for pitch variability, Parola et al.
+//! 2020; speaking rate tracks depression severity on 8 kHz phone recordings, r = -0.23, Mundt
+//! et al. 2007; tempo is the strongest within-speaker cue under stress, Kappen et al. 2024),
+//! while pitch variability alone is inconsistent, even changing sign between read and
+//! conversational speech (Quatieri and Malyska 2012), so a flag never rests on pitch alone.
+//! Every threshold below is the research proposal's (marked "proposal") or an engineering
+//! default; none was fitted on data.
+//!
+//! **Windows.** The speaker's own stream (their frames, pauses inside their turns included) is
+//! cut into consecutive 10 s windows (1000 frames, proposal). A window is measured when at
+//! least 3 s of it is voiced (engineering default: the proposal asks for 15 s voiced over
+//! three windows; 3 s per window lets a hesitant speaker with long pauses still be measured).
+//! Per window:
+//!
+//! * **pitch SD** and **pitch range**: standard deviation and p90 minus p10 of the voiced f0
+//!   in semitones, after dropping values more than 9 st from the window median (octave
+//!   errors);
+//! * **articulation rate**: syllable nuclei per second of phonation over the window (a second
+//!   [`RateTracker`] with a 10 s window, read when the window closes);
+//! * **pause ratio**: pause frames over the window (the same tracker);
+//! * **turn latency**: the mean gap between the end of another speaker's voiced speech and
+//!   this speaker's next voiced frame, for the turns that start in the window. Measured only
+//!   when the integrator gives the other side its own speaker id (each switch counted once,
+//!   overlaps skipped, a gap clamped to 10 s so one long hold does not dominate); a single
+//!   speaker never has it. It depends on the order the speakers' pushes arrive in (live
+//!   order is assumed), not on how one speaker's samples are chunked;
+//! * **arousal**: the mean tracked arousal of the read steps in the window;
+//! * **restricted share**: frames with the restricted-speech (whisper) event above 0.5.
+//!
+//! **Reference.** The speaker's own early speech: the measured windows of their first
+//! [`LOW_AROUSAL_REFERENCE_S`] seconds of speech (30 s by default, the proposal's lower end;
+//! [`Engine::set_low_arousal_reference_s`] sets 10 to 120 s), each feature the median over
+//! those windows (the latency the mean over all their turns, needing at least two). A window
+//! enters the reference only when the baselines could learn for at least half of its frames
+//! (stress below 50, no event, see the baseline policy), its own evidence (below) is at most
+//! 0.5 and the speaker does not read low arousal: so a flat or distressed stretch is never
+//! absorbed, and the reference is frozen once full. Until it is full the windows collected so
+//! far are the running reference (the comparison starts after the first measured window);
+//! the drop path below uses the step baselines with their 1 s cold start.
+//!
+//! **Window evidence.** Memberships are piecewise linear (`ramp_down(x, a, b)` is 1 at or below
+//! `a`, 0 at or above `b`; `ramp_up` the mirror), each 0.5 at the proposal's threshold:
 //!
 //! | Name | Input | Membership |
 //! |------|-------|------------|
-//! | narrow | pitch range minus the speaker's range baseline, st | `ramp_down(-3, -1)` (0.5 at -2 st) |
-//! | slow | `rate_dev_z` | `ramp_down(-1.5, -0.5)` (0.5 at z = -1) |
-//! | paused | pause share minus the speaker's usual pause share | `ramp_up(0.05, 0.20)` |
-//! | quiet | level deviation, dB | `0.6 * ramp_down(-10, -4)` (weak: phone gain control) |
-//! | voiced | voiced share of the speech frames of the last second | `ramp_up(0.3, 0.6)` |
-//! | aroused | tracked arousal | `ramp_up(0.55, 0.70)` |
+//! | slow | rate over reference rate | `ramp_down(0.80, 0.90)` (proposal: <= 0.85 x) |
+//! | paused | pause ratio over max(reference, 0.05) | `ramp_up(1.3, 1.7)` (proposal: >= 1.5 x), and `ramp_up(0.30, 0.40)` of the pause ratio itself (proposal: >= 0.35) |
+//! | late | latency over max(reference, 0.2 s) | `ramp_up(1.7, 2.3)` (proposal: >= 2 x) |
+//! | flatter | pitch SD over max(reference, 0.5 st) | `ramp_down(0.5, 0.7)` (proposal: <= 0.6 x) |
+//! | narrower | reference range minus range, st | `ramp_up(1.5, 2.5)` (proposal: >= 2 st) |
+//! | no rise | arousal minus reference arousal | `ramp_down(0.05, 0.15)` (engineering default) |
 //!
-//! **Sustained evidence** of a step: `min(narrow, max(slow, paused, quiet), voiced,
-//! 1 - restricted, 1 - aroused)`, with `restricted` the restricted-speech event score. A
-//! whisper is unvoiced and has no pitch range, so it never reads flat: it stays
-//! "constrained". Research/arousal-stress.md describes low arousal as lower pitch, slower and
-//! narrow range, and research/speaking-rate-pauses.md hesitation with narrow range as
-//! withdrawn; a narrow range is required, the other cues may stand in for each other.
+//! `timing = max(slow, paused, late)`, `pitch = max(flatter, narrower)` and
+//! `evidence = min(timing, no rise, 1 - restricted share) * (0.5 + 0.5 * pitch)`. Timing is
+//! required; pitch is support: timing alone gives at most 0.5 (the on threshold, never above
+//! it, so slow speech with a usual melody is not flagged), timing plus a clear pitch change
+//! gives 1, and a flatter melody at the usual tempo gives 0 (more consistent with calming
+//! down). The "no rise" gate uses the cue arousal (pitch, range, spectral balance and level
+//! against the speaker's own baselines), not the stress score: the rule base reads withdrawn
+//! speech (lower, slower, narrower) as medium stress on purpose, so stress would veto the very
+//! pattern sought. It keeps tense, controlled high arousal (proposal: median f0 and spectral
+//! balance not raised) out.
 //!
-//! **Hold.** `held` is the time with evidence above 0.5 over the last `FLAT_WINDOW_S` (5 s)
-//! of this speaker's steps, and `flat_sustained = min(gate, level)` with
-//! `gate = (held - 1.5 s) / 3 s` clamped to 0..1 (0.5 at exactly 3 s held, 1 at 4.5 s) and
-//! `level` the mean evidence of the held steps. So it reads above 0.5 only once about
-//! `FLAT_HOLD_S` (3 s) of flat evidence sit within 5 s. A step with too little speech to be
-//! read (a pause) carries the evidence of the step before: a pause inside a flat stretch
-//! neither breaks it nor builds it from nothing.
+//! **Three of four.** The windows score is the third largest evidence among the last four
+//! measured windows compared with a reference (0 with fewer than three): it is above 0.5 only
+//! when three of the last four windows are, so at least 30 s of the speaker's stream, and it
+//! clears once two windows in a row fail. A window too unvoiced to be measured (silence, a
+//! whisper) neither builds nor breaks the run. The windows score of a step is gated by the
+//! step itself: `min(windows, voiced, 1 - restricted, 1 - aroused)`, with voiced
+//! `ramp_up(0.3, 0.6)` of the voiced share of the speech frames of the last second, restricted
+//! the restricted-speech event score of the step and aroused `ramp_up(0.55, 0.70)` of the
+//! tracked arousal; so a whisper never reads flat, it stays "constrained".
 //!
-//! **Sharp drop after a peak.** `drop = min(ramp_up(peak, 55, 65), ramp_down(now, 30, 40),
-//! ramp_down(range dev, -1.5, -0.5), voiced, 1 - restricted, 1 - aroused)`, with `peak` the
-//! highest tracked stress of this speaker over the last `FLAT_DROP_WINDOW_S` (10 s) of its
-//! steps and `now` the tracked stress after this step: stress fell from about 60 or more to
-//! about 35 or less within 10 s and the pitch range narrowed. It counts above 0.5 once it
-//! has stayed above 0.5 for `FLAT_DROP_HOLD_S` (1 s); otherwise it is capped at 0.5.
+//! **Kind** (a hint for the listener, never a diagnosis). When the windows score is above
+//! 0.5: [`LowArousalKind::HesitantLow`] when the pause or latency cue was above 0.5 in at
+//! least half of the windows that count (the pattern reported for depression, PTSD and flat
+//! affect), else [`LowArousalKind::FluentLow`] (slower and flatter without more hesitation,
+//! also consistent with calming down or tiredness). Proposal, untested.
 //!
-//! `flat = max(flat_sustained, drop)`.
+//! **Sharp drop after a peak.** Freezing may follow a high-stress stretch within seconds, far
+//! faster than three windows (research/flat-affect-dissociation.md: freezing may simply stop
+//! speech). `drop = min(ramp_up(peak, 55, 65), ramp_down(now, 30, 40), ramp_down(range dev,
+//! -1.5, -0.5), voiced, 1 - restricted, 1 - aroused)`, with `peak` the highest tracked stress
+//! of this speaker over the last 10 s of its steps, `now` the tracked stress after this step
+//! and `range dev` the 2 s pitch range minus the speaker's range baseline: stress fell from
+//! about 60 or more to about 35 or less within 10 s and the pitch range narrowed. It counts
+//! above 0.5 once it has stayed above 0.5 for 1 s; otherwise it is capped at 0.5. It sets no
+//! kind. A step that is not read (a pause) carries the step-level values of the step before.
 //!
-//! **History.** Nothing is inferred from the first seconds alone: the evidence is 0 until the
-//! speaker has `FLAT_MIN_SPEECH_S` (10 s) of speech (speech share times step length,
-//! summed), and it needs the step baselines (cold start 1 s) for the range deviation. Before
-//! that `flat` is `None` (not measured); it is also `None` on steps that are not read.
+//! `flat = max(windows score gated, drop)`.
 //!
-//! **Baselines.** While the sustained or drop evidence of the previous step is above 0.5, the
-//! three step baselines (pitch range, pause share, rate) do not learn, so a long flat stretch
-//! is not absorbed into "the speaker's usual" (the frame baselines keep their own policy).
-//! A speaker who stays flat for the rest of the call therefore keeps reading flat, which is
-//! the intent: the comparison is with how they spoke earlier.
+//! **History.** Nothing is reported from the first seconds alone: `flat` is `None` (not
+//! measured) until the speaker has 10 s of speech (speech share times step length, summed),
+//! and on steps that are not read.
+//!
+//! **Baselines.** While the previous step read low arousal (either path above 0.5), the three
+//! step baselines (pitch range, pause share, rate) do not learn and no window enters the
+//! reference, so a long flat stretch is not absorbed into "the speaker's usual" (the frame
+//! baselines keep their own policy). A speaker who stays flat for the rest of the call
+//! therefore keeps reading flat, which is the intent: the comparison is with how they spoke
+//! earlier.
 //!
 //! # Third voices
 //!
@@ -215,15 +274,16 @@
 //!
 //! # Memory and determinism
 //!
-//! Per speaker about 128 KB, counted from the buffer sizes: the front end about 44 KB (analysis
+//! Per speaker about 150 KB, counted from the buffer sizes: the front end about 44 KB (analysis
 //! span, YIN, a 1024 point FFT with its tables and the cepstral history), the modulation
 //! analyzer about 56 KB (two modulation spectrum tables, rings, a 128 point FFT), the rate
 //! tracker about 5.6 KB (4 s of 12-byte slots and a level histogram), the six cue baselines
 //! about 10 KB, the three step baselines about 5 KB, the rings 2.4 KB, the one-second block
-//! of rule inputs 2 KB, the join of the two
-//! front ends about 6 KB (64 queued frames and 64 f0 slots), the low-arousal detector
-//! (5 s and 10 s of step values: 600 bytes at 100 ms steps, 6 KB at 10 ms steps) and the step
-//! buffers about 100 bytes. The score builder keeps every scored step (about 41 bytes each,
+//! of rule inputs 2 KB, the join of the two front ends about 6 KB (64 queued frames and 64 f0
+//! slots), the low-arousal detector about 22 KB (a 10 s rate tracker of 12.8 KB, 10 s of
+//! window f0 and its sort buffer of 4 KB each, at most 16 reference windows, and 10 s of step
+//! stress: 400 bytes at 100 ms steps, 4 KB at 10 ms steps) and the step buffers about 100
+//! bytes. The score builder keeps every scored step (about 41 bytes each,
 //! see [`ScoreBuilder`]). Nothing allocates per 10 ms frame; each step allocates its `fired`
 //! list.
 //! The output depends only on the samples, the times and the speaker ids, never on how the
@@ -238,7 +298,7 @@ use crate::frame::{FrameFeatures, HOP_LEN, Prosody, ProsodyConfig, SAMPLE_RATE};
 use crate::fuzzy::{Engine as FuzzyEngine, Outcome, deviation};
 use crate::modulation::{ModFeatures, ModulationAnalyzer, ModulationConfig};
 use crate::pitch::st_to_hz;
-use crate::rate::{RateConfig, RateTracker};
+use crate::rate::{RateConfig, RateFeatures, RateTracker};
 use crate::score::{CallScore, Reading, ScoreBuilder, Step, VocalEvents};
 use crate::track::{Kalman, KalmanConfig};
 
@@ -253,6 +313,24 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self { step_ms: 100 }
     }
+}
+
+/// Default seconds of a speaker's own early speech that form the low-arousal reference (the
+/// lower end of the 30 to 60 s of research/flat-affect-dissociation.md, so short calls get a
+/// reference sooner); see [`Engine::set_low_arousal_reference_s`].
+pub const LOW_AROUSAL_REFERENCE_S: f64 = 30.0;
+
+/// Which pattern a low vocal arousal reading follows. A hint for the human listener, never a
+/// diagnosis: both are "low vocal arousal, not necessarily calm".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LowArousalKind {
+    /// Slower (or slower and flatter) than this speaker's early speech, without more pauses or
+    /// longer answers. Also consistent with calming down, tiredness or a quieter topic.
+    FluentLow,
+    /// More pauses or longer answer latencies than this speaker's early speech, with a flatter
+    /// melody: closer to the slowed, hesitant pattern reported for depression, PTSD and flat
+    /// affect, and also consistent with thinking, reading or a poor line.
+    HesitantLow,
 }
 
 /// Deviations of the cues from the speaker's own baseline (None until the baseline is warm).
@@ -305,13 +383,18 @@ pub struct Frame {
     pub events: EventScores,
     /// Possibly restricted speech (whisper, very quiet): never read as calm.
     pub restricted_speech: bool,
-    /// Low vocal arousal, 0 to 1 (on above 0.5): the voice is markedly flatter and slower,
-    /// more paused or quieter than this speaker's own earlier speech in the call, or arousal
-    /// dropped sharply right after a high-stress stretch. Not necessarily calm (it may be
-    /// frozen, exhausted or dissociated). None until the speaker has 10 s of speech, on steps
-    /// that are not read (stress None) and for a third-party speaker. Fed to
-    /// [`Reading::flat`]; see the module documentation for the rule.
+    /// Low vocal arousal, 0 to 1 (on above 0.5): over three of the last four 10 s windows of
+    /// this speaker, the speech is slower or more hesitant (timing, required) and flatter
+    /// (pitch, support) than their own early speech in the call, without an arousal rise; or
+    /// arousal dropped sharply right after a high-stress stretch. Slower speech with a usual
+    /// melody reaches at most 0.5. Not necessarily calm (it may be frozen, exhausted or
+    /// dissociated). None until the speaker has 10 s of speech, on steps that are not read
+    /// (stress None) and for a third-party speaker. Fed to [`Reading::flat`]; see the module
+    /// documentation for the rule.
     pub low_arousal: Option<f32>,
+    /// The kind of the low vocal arousal, a hint and never a diagnosis: set only while the
+    /// windowed rule reads above 0.5 (None below, and when only the drop after a peak is on).
+    pub low_arousal_kind: Option<LowArousalKind>,
     /// The speaker was marked with [`Engine::mark_third_party`]: this frame is analysed but
     /// not scored as a caller (only its shout score reaches the call score, as
     /// [`Step::third_party_shout`]).
@@ -373,30 +456,62 @@ const AROUSAL_WEIGHTS: [f64; 4] = [0.45, 0.20, 0.20, 0.15];
 const AROUSAL_Z_CAP: f32 = 4.0;
 /// Weighted z that moves arousal from 0.5 to 1.
 const AROUSAL_Z_SPAN: f64 = 4.0;
-/// Low arousal: least speech of the speaker (seconds) before anything is inferred.
+/// Low arousal: least speech of the speaker (seconds) before anything is reported.
 const FLAT_MIN_SPEECH_S: f64 = 10.0;
-/// Low arousal: frames of the window the sustained evidence is held over (5 s).
-const FLAT_WINDOW_FRAMES: usize = 500;
-/// Low arousal: seconds of held evidence at which the sustained score reaches 0.5.
-const FLAT_HOLD_S: f64 = 3.0;
-/// Low arousal: seconds over which the hold gate goes from 0 to 0.5 and from 0.5 to 1.
-const FLAT_HOLD_RAMP_S: f64 = 1.5;
+/// Low arousal: frames of one analysis window of the speaker's stream (10 s, proposal).
+const FLAT_WIN_FRAMES: usize = 1000;
+/// Low arousal: [`FLAT_WIN_FRAMES`] in milliseconds, the window of its rate tracker.
+const FLAT_WIN_MS: u32 = 10_000;
+/// Low arousal: windows looked back over (proposal: "3 of the last 4").
+const FLAT_WIN_HISTORY: usize = 4;
+/// Low arousal: windows of the history that must agree (proposal).
+const FLAT_WIN_AGREE: usize = 3;
+/// Low arousal: least voiced frames of a measured window (3 s, engineering default).
+const FLAT_WIN_MIN_VOICED: usize = 300;
+/// Low arousal: f0 values farther than this from the window median are octave errors, st
+/// (engineering default: between the widest lively swing and an octave).
+const FLAT_OCTAVE_GUARD_ST: f32 = 9.0;
+/// Low arousal: allowed reference lengths, seconds of speech (engineering bounds).
+const FLAT_REF_RANGE_S: (f64, f64) = (10.0, 120.0);
+/// Low arousal: most windows in the reference (the reference is full after this many).
+const FLAT_REF_MAX_WINDOWS: usize = 16;
+/// Low arousal: least share of a window's frames with learning baselines for it to enter the
+/// reference (engineering default).
+const FLAT_REF_LEARN_SHARE: f32 = 0.5;
+/// Low arousal: least turns in the reference for a reference latency (engineering default).
+const FLAT_LATENCY_MIN_REF: usize = 2;
+/// Low arousal: a turn latency is clamped to this, seconds (engineering default).
+const FLAT_LATENCY_MAX_S: f64 = 10.0;
+/// Low arousal: rate over reference rate where "slow" is 1 and 0 (0.5 at 0.85, proposal).
+const FLAT_RATE_RATIO: (f32, f32) = (0.80, 0.90);
+/// Low arousal: pause ratio over reference where "paused" is 0 and 1 (0.5 at 1.5, proposal).
+const FLAT_PAUSE_RATIO: (f32, f32) = (1.3, 1.7);
+/// Low arousal: pause ratio where "paused" is 0 and 1 (0.5 at 0.35, proposal).
+const FLAT_PAUSE_ABS: (f32, f32) = (0.30, 0.40);
+/// Low arousal: least reference pause ratio a ratio is taken against (engineering default).
+const FLAT_PAUSE_REF_FLOOR: f32 = 0.05;
+/// Low arousal: latency over reference where "late" is 0 and 1 (0.5 at 2, proposal).
+const FLAT_LATENCY_RATIO: (f32, f32) = (1.7, 2.3);
+/// Low arousal: least reference latency a ratio is taken against, s (engineering default).
+const FLAT_LATENCY_REF_FLOOR_S: f32 = 0.2;
+/// Low arousal: pitch SD over reference where "flatter" is 1 and 0 (0.5 at 0.6, proposal).
+const FLAT_SD_RATIO: (f32, f32) = (0.5, 0.7);
+/// Low arousal: least reference pitch SD a ratio is taken against, st (engineering default).
+const FLAT_SD_REF_FLOOR_ST: f32 = 0.5;
+/// Low arousal: range drop (st) where "narrower" is 0 and 1 (0.5 at 2 st, proposal).
+const FLAT_RANGE_DROP_ST: (f32, f32) = (1.5, 2.5);
+/// Low arousal: arousal rise over the reference where "no rise" is 1 and 0 (0.5 at +0.1, a
+/// weighted z of +0.4; engineering default).
+const FLAT_AROUSAL_RISE: (f32, f32) = (0.05, 0.15);
+/// Low arousal: window evidence of timing alone, without pitch support (at most the on
+/// threshold, never above it).
+const FLAT_TIMING_ONLY: f32 = 0.5;
 /// Low arousal: frames of the window searched for a stress peak before a drop (10 s).
 const FLAT_DROP_WINDOW_FRAMES: usize = 1000;
 /// Low arousal: seconds the drop evidence stays above 0.5 before it counts above 0.5.
 const FLAT_DROP_HOLD_S: f64 = 1.0;
-/// Low arousal: pitch range deviation (st) where "narrow" is 1 and 0.
-const FLAT_NARROW_ST: (f32, f32) = (-3.0, -1.0);
 /// Low arousal: pitch range deviation (st) where "narrowed" (drop path) is 1 and 0.
 const FLAT_DROP_NARROW_ST: (f32, f32) = (-1.5, -0.5);
-/// Low arousal: rate z where "slow" is 1 and 0.
-const FLAT_SLOW_Z: (f32, f32) = (-1.5, -0.5);
-/// Low arousal: pause share deviation where "paused" is 0 and 1.
-const FLAT_PAUSE_DEV: (f32, f32) = (0.05, 0.20);
-/// Low arousal: level deviation (dB) where "quiet" is 1 and 0.
-const FLAT_QUIET_DB: (f32, f32) = (-10.0, -4.0);
-/// Low arousal: weight of "quiet" (level is weak on phones because of gain control).
-const FLAT_QUIET_WEIGHT: f32 = 0.6;
 /// Low arousal: voiced share of the speech frames where "voiced" is 0 and 1.
 const FLAT_VOICED: (f32, f32) = (0.3, 0.6);
 /// Low arousal: tracked arousal where "aroused" is 0 and 1.
@@ -534,14 +649,8 @@ struct FlatInputs {
     read: bool,
     /// Seconds of speech in the step (speech share times step length).
     speech_s: f64,
-    /// Pitch range minus the range baseline, semitones.
+    /// Pitch range (2 s) minus the range baseline, semitones.
     range_dev_st: Option<f32>,
-    /// Robust z of the articulation rate.
-    rate_z: Option<f32>,
-    /// Pause share minus the speaker's usual pause share.
-    pause_dev: Option<f32>,
-    /// Level deviation, dB.
-    loudness_dev_db: Option<f32>,
     /// Voiced share of the speech frames of the last second.
     voicing: f32,
     /// Restricted-speech event score of the step.
@@ -553,26 +662,12 @@ struct FlatInputs {
 }
 
 impl FlatInputs {
-    /// The gates shared by both paths: voiced, not a whisper, not aroused.
+    /// The step gates of both paths: voiced, not a whisper, not aroused.
     fn gates(&self) -> f32 {
         let voiced = ramp_up(self.voicing, FLAT_VOICED);
         let not_restricted = 1.0 - self.restricted.clamp(0.0, 1.0);
         let not_aroused = self.arousal.map_or(1.0, |a| 1.0 - ramp_up(a, FLAT_AROUSED));
         voiced.min(not_restricted).min(not_aroused)
-    }
-
-    /// The sustained evidence: narrow range AND (slow OR paused OR quiet), gated.
-    fn sustained(&self) -> f32 {
-        let Some(range) = self.range_dev_st else {
-            return 0.0;
-        };
-        let narrow = ramp_down(range, FLAT_NARROW_ST);
-        let slow = self.rate_z.map_or(0.0, |z| ramp_down(z, FLAT_SLOW_Z));
-        let paused = self.pause_dev.map_or(0.0, |d| ramp_up(d, FLAT_PAUSE_DEV));
-        let quiet = self
-            .loudness_dev_db
-            .map_or(0.0, |d| FLAT_QUIET_WEIGHT * ramp_down(d, FLAT_QUIET_DB));
-        narrow.min(slow.max(paused).max(quiet)).min(self.gates())
     }
 
     /// The drop evidence: stress `peak` of the last 10 s high, stress low now, range
@@ -588,6 +683,256 @@ impl FlatInputs {
     }
 }
 
+/// What the low-arousal detector needs from one 10 ms frame besides the frame itself.
+#[derive(Debug, Clone, Copy)]
+struct FlatFrame {
+    /// Whether the baselines may learn on this frame (the baseline policy).
+    learn: bool,
+    /// Whether the restricted-speech event is active on this frame.
+    restricted: bool,
+    /// Call time at the end of the frame, ms.
+    t_ms: u64,
+    /// Call time of the latest voiced frame of any other (not third-party) speaker, ms.
+    other_end_ms: Option<u64>,
+    /// Seconds of speech the reference is to hold.
+    ref_target_s: f64,
+}
+
+/// Sums over the frames of the current 10 s window.
+#[derive(Debug, Clone)]
+struct WindowAcc {
+    frames: usize,
+    /// Voiced f0 of the window, semitones (capacity [`FLAT_WIN_FRAMES`]).
+    f0: Vec<f32>,
+    speech: usize,
+    learn: usize,
+    restricted: usize,
+    arousal_sum: f64,
+    arousal_n: usize,
+    latency_sum: f64,
+    latency_n: usize,
+}
+
+impl WindowAcc {
+    fn new() -> Self {
+        Self {
+            frames: 0,
+            f0: Vec::with_capacity(FLAT_WIN_FRAMES),
+            speech: 0,
+            learn: 0,
+            restricted: 0,
+            arousal_sum: 0.0,
+            arousal_n: 0,
+            latency_sum: 0.0,
+            latency_n: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.frames = 0;
+        self.f0.clear();
+        self.speech = 0;
+        self.learn = 0;
+        self.restricted = 0;
+        self.arousal_sum = 0.0;
+        self.arousal_n = 0;
+        self.latency_sum = 0.0;
+        self.latency_n = 0;
+    }
+
+    /// The measurements of the window with the window rate tracker's `rate`, `None` when too
+    /// little of it is voiced. `scratch` is a sort buffer.
+    fn stats(&self, rate: &RateFeatures, scratch: &mut Vec<f32>) -> Option<WindowStats> {
+        if self.f0.len() < FLAT_WIN_MIN_VOICED {
+            return None;
+        }
+        scratch.clear();
+        scratch.extend(self.f0.iter().copied().filter(|v| v.is_finite()));
+        scratch.sort_unstable_by(f32::total_cmp);
+        let median = quantile(scratch, 0.5)?;
+        scratch.retain(|v| (v - median).abs() <= FLAT_OCTAVE_GUARD_ST);
+        if scratch.len() < FLAT_WIN_MIN_VOICED {
+            return None;
+        }
+        let range = quantile(scratch, 0.9)? - quantile(scratch, 0.1)?;
+        let n = count_f64(scratch.len());
+        let mean = scratch.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+        let var = scratch
+            .iter()
+            .map(|&v| (f64::from(v) - mean).powi(2))
+            .sum::<f64>()
+            / n;
+        let frames = self.frames.max(1);
+        Some(WindowStats {
+            sd: crate::narrow(var.sqrt()),
+            range,
+            artic: rate.artic_rate.filter(|r| r.is_finite() && *r > 0.0),
+            pause: if rate.pause_ratio.is_finite() {
+                rate.pause_ratio.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            latency_sum: self.latency_sum,
+            latency_n: self.latency_n,
+            arousal: (self.arousal_n > 0)
+                .then(|| crate::narrow(self.arousal_sum / count_f64(self.arousal_n))),
+            learn_share: ratio(self.learn, frames),
+            restricted_share: ratio(self.restricted, frames),
+            speech_s: count_f64(self.speech) / 100.0,
+        })
+    }
+}
+
+/// The measurements of one 10 s window of one speaker.
+#[derive(Debug, Clone, Copy, Default)]
+struct WindowStats {
+    /// Standard deviation of the voiced f0, semitones.
+    sd: f32,
+    /// p90 minus p10 of the voiced f0, semitones.
+    range: f32,
+    /// Articulation rate, nuclei per second of phonation.
+    artic: Option<f32>,
+    /// Pause frames over the window.
+    pause: f32,
+    /// Sum of the turn latencies starting in the window, seconds.
+    latency_sum: f64,
+    /// Turn latencies starting in the window.
+    latency_n: usize,
+    /// Mean tracked arousal of the read steps.
+    arousal: Option<f32>,
+    /// Share of the frames on which the baselines could learn.
+    learn_share: f32,
+    /// Share of the frames with the restricted-speech event active.
+    restricted_share: f32,
+    /// Seconds of speech in the window.
+    speech_s: f64,
+}
+
+impl WindowStats {
+    /// The mean turn latency of the window, seconds.
+    fn latency(&self) -> Option<f32> {
+        (self.latency_n > 0).then(|| crate::narrow(self.latency_sum / count_f64(self.latency_n)))
+    }
+}
+
+/// The reference a window is compared with (medians over the reference windows).
+#[derive(Debug, Clone, Copy, Default)]
+struct Reference {
+    sd: f32,
+    range: f32,
+    artic: Option<f32>,
+    pause: f32,
+    latency: Option<f32>,
+    arousal: Option<f32>,
+}
+
+/// The evidence of one window and whether a hesitation cue (pauses, latency) fired.
+#[derive(Debug, Clone, Copy, Default)]
+struct WindowEvidence {
+    evidence: f32,
+    hesitant: bool,
+}
+
+/// The median of `values` (`None` when there are none), sorted in `scratch`.
+fn median_in(scratch: &mut Vec<f32>, values: impl Iterator<Item = f32>) -> Option<f32> {
+    scratch.clear();
+    scratch.extend(values.filter(|v| v.is_finite()));
+    scratch.sort_unstable_by(f32::total_cmp);
+    quantile(scratch, 0.5)
+}
+
+/// The windows of the speaker's early speech.
+#[derive(Debug, Clone)]
+struct ReferenceStore {
+    windows: Vec<WindowStats>,
+    speech_s: f64,
+}
+
+impl ReferenceStore {
+    fn new() -> Self {
+        Self {
+            windows: Vec::with_capacity(FLAT_REF_MAX_WINDOWS),
+            speech_s: 0.0,
+        }
+    }
+
+    /// Whether the reference holds `target_s` seconds of speech (or its most windows).
+    fn is_full(&self, target_s: f64) -> bool {
+        self.speech_s >= target_s || self.windows.len() >= FLAT_REF_MAX_WINDOWS
+    }
+
+    fn add(&mut self, w: WindowStats) {
+        if self.windows.len() < FLAT_REF_MAX_WINDOWS {
+            self.windows.push(w);
+            self.speech_s += w.speech_s;
+        }
+    }
+
+    /// The reference so far, `None` before its first window.
+    fn summary(&self, scratch: &mut Vec<f32>) -> Option<Reference> {
+        let all = &self.windows;
+        let sd = median_in(scratch, all.iter().map(|w| w.sd))?;
+        let range = median_in(scratch, all.iter().map(|w| w.range))?;
+        let pause = median_in(scratch, all.iter().map(|w| w.pause))?;
+        let artic = median_in(scratch, all.iter().filter_map(|w| w.artic));
+        let arousal = median_in(scratch, all.iter().filter_map(|w| w.arousal));
+        let (total, turns) = all.iter().fold((0.0f64, 0usize), |(total, turns), win| {
+            (total + win.latency_sum, turns + win.latency_n)
+        });
+        let latency =
+            (turns >= FLAT_LATENCY_MIN_REF).then(|| crate::narrow(total / count_f64(turns)));
+        Some(Reference {
+            sd,
+            range,
+            artic,
+            pause,
+            latency,
+            arousal,
+        })
+    }
+}
+
+/// The evidence of window `w` against reference `base` (see the module documentation).
+fn window_evidence(w: &WindowStats, base: &Reference) -> WindowEvidence {
+    let slow = match (w.artic, base.artic) {
+        (Some(now), Some(early)) if early > 0.0 => ramp_down(now / early, FLAT_RATE_RATIO),
+        _ => 0.0,
+    };
+    let paused = ramp_up(
+        w.pause / base.pause.max(FLAT_PAUSE_REF_FLOOR),
+        FLAT_PAUSE_RATIO,
+    )
+    .min(ramp_up(w.pause, FLAT_PAUSE_ABS));
+    let late = match (w.latency(), base.latency) {
+        (Some(now), Some(early)) => ramp_up(
+            now / early.max(FLAT_LATENCY_REF_FLOOR_S),
+            FLAT_LATENCY_RATIO,
+        ),
+        _ => 0.0,
+    };
+    let timing = slow.max(paused).max(late);
+    let flatter = ramp_down(w.sd / base.sd.max(FLAT_SD_REF_FLOOR_ST), FLAT_SD_RATIO);
+    let narrower = ramp_up(base.range - w.range, FLAT_RANGE_DROP_ST);
+    let pitch = flatter.max(narrower);
+    let no_rise = match (w.arousal, base.arousal) {
+        (Some(now), Some(early)) => ramp_down(now - early, FLAT_AROUSAL_RISE),
+        _ => 1.0,
+    };
+    let gate = no_rise.min(1.0 - w.restricted_share.clamp(0.0, 1.0));
+    let support = FLAT_TIMING_ONLY + (1.0 - FLAT_TIMING_ONLY) * pitch;
+    WindowEvidence {
+        evidence: (timing.min(gate) * support).clamp(0.0, 1.0),
+        hesitant: paused.max(late) > EVENT_ON,
+    }
+}
+
+/// One step of the low-arousal detector: the score and its kind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FlatOut {
+    score: f32,
+    kind: Option<LowArousalKind>,
+}
+
 /// The low vocal arousal detector of one speaker (see the module documentation).
 #[derive(Debug, Clone)]
 struct FlatDetector {
@@ -595,16 +940,30 @@ struct FlatDetector {
     hop_s: f64,
     /// Seconds of this speaker's speech so far.
     speech_s: f64,
-    /// Sustained evidence of the last 5 s of steps.
-    evidence: Ring,
     /// Tracked stress of the last 10 s of steps (NaN when the step was not read).
     stress: Ring,
-    /// Sustained evidence of the previous step (carried over steps that are not read).
-    last: f32,
+    /// Gated windows score of the previous step (carried over steps that are not read).
+    last_windows: f32,
     /// Drop evidence of the previous step (carried likewise).
     last_drop: f32,
     /// Consecutive steps with the drop evidence above 0.5.
     drop_steps: usize,
+    /// The current 10 s window.
+    win: WindowAcc,
+    /// Articulation rate and pauses over the last 10 s.
+    rate: RateTracker,
+    /// The speaker's early speech.
+    reference: ReferenceStore,
+    /// Evidence of the last measured windows (a ring).
+    history: [Option<WindowEvidence>; FLAT_WIN_HISTORY],
+    /// Next slot of `history`.
+    history_pos: usize,
+    /// Call time of this speaker's latest voiced frame, ms.
+    last_voiced_ms: Option<u64>,
+    /// The other speaker's speech end already counted as a turn switch, ms.
+    switch_seen: Option<u64>,
+    /// Sort buffer.
+    scratch: Vec<f32>,
 }
 
 impl FlatDetector {
@@ -613,17 +972,162 @@ impl FlatDetector {
         Self {
             hop_s,
             speech_s: 0.0,
-            evidence: Ring::new(FLAT_WINDOW_FRAMES.div_ceil(per)),
             stress: Ring::new(FLAT_DROP_WINDOW_FRAMES.div_ceil(per)),
-            last: 0.0,
+            last_windows: 0.0,
             last_drop: 0.0,
             drop_steps: 0,
+            win: WindowAcc::new(),
+            rate: RateTracker::new(RateConfig {
+                window_ms: FLAT_WIN_MS,
+                ..RateConfig::default()
+            }),
+            reference: ReferenceStore::new(),
+            history: [None; FLAT_WIN_HISTORY],
+            history_pos: 0,
+            last_voiced_ms: None,
+            switch_seen: None,
+            scratch: Vec::with_capacity(FLAT_WIN_FRAMES),
         }
     }
 
     /// Whether the previous step showed low arousal: the step baselines then do not learn.
     fn holds_back(&self) -> bool {
-        self.last.max(self.last_drop) > EVENT_ON
+        self.last_windows.max(self.last_drop) > EVENT_ON
+    }
+
+    /// Call time of this speaker's latest voiced frame, ms.
+    fn last_voiced_ms(&self) -> Option<u64> {
+        self.last_voiced_ms
+    }
+
+    /// One 10 ms frame of this speaker.
+    fn frame(&mut self, f: &FrameFeatures, x: &FlatFrame) {
+        self.rate.push(f);
+        if f.voiced {
+            self.note_turn(x);
+        }
+        let acc = &mut self.win;
+        acc.frames += 1;
+        if let Some(st) = f.f0_st.filter(|st| f.voiced && st.is_finite()) {
+            acc.f0.push(st);
+        }
+        acc.speech += usize::from(is_speech(f));
+        acc.learn += usize::from(x.learn);
+        acc.restricted += usize::from(x.restricted);
+        if acc.frames >= FLAT_WIN_FRAMES {
+            let rate = self.rate.features();
+            let stats = self.win.stats(&rate, &mut self.scratch);
+            self.win.clear();
+            if let Some(stats) = stats {
+                self.close_window(stats, x.ref_target_s);
+            }
+        }
+    }
+
+    /// A voiced frame: counts a turn latency when another speaker spoke since this speaker's
+    /// previous voiced frame (each switch once; an overlap is skipped).
+    fn note_turn(&mut self, x: &FlatFrame) {
+        if let Some(other) = x.other_end_ms
+            && self.last_voiced_ms.is_none_or(|own| other > own)
+            && self.switch_seen != Some(other)
+        {
+            self.switch_seen = Some(other);
+            if x.t_ms >= other {
+                let gap = ms_to_s(x.t_ms - other).min(FLAT_LATENCY_MAX_S);
+                self.win.latency_sum += gap;
+                self.win.latency_n += 1;
+            }
+        }
+        self.last_voiced_ms = Some(self.last_voiced_ms.map_or(x.t_ms, |v| v.max(x.t_ms)));
+    }
+
+    /// A measured window: compared with the reference so far (when there is one), then added
+    /// to the reference while it is not full, the window is not flat, the speaker does not
+    /// read low arousal and the baselines could learn for most of it.
+    fn close_window(&mut self, stats: WindowStats, ref_target_s: f64) {
+        let evidence = self
+            .reference
+            .summary(&mut self.scratch)
+            .map(|base| window_evidence(&stats, &base));
+        let quiet_window = evidence.is_none_or(|e| e.evidence <= EVENT_ON);
+        if !self.reference.is_full(ref_target_s)
+            && quiet_window
+            && !self.holds_back()
+            && stats.learn_share >= FLAT_REF_LEARN_SHARE
+            && stats.restricted_share <= EVENT_ON
+        {
+            self.reference.add(stats);
+        }
+        if let Some(e) = evidence {
+            self.push_window(e);
+        }
+    }
+
+    /// Appends the evidence of a window compared with the reference.
+    fn push_window(&mut self, e: WindowEvidence) {
+        if let Some(slot) = self.history.get_mut(self.history_pos) {
+            *slot = Some(e);
+        }
+        self.history_pos = (self.history_pos + 1) % FLAT_WIN_HISTORY;
+    }
+
+    /// The windows score (the third largest evidence of the last four windows, 0 with fewer
+    /// than three) and its kind when it is above 0.5.
+    fn windows_score(&self) -> (f32, Option<LowArousalKind>) {
+        let mut held = [0.0f32; FLAT_WIN_HISTORY];
+        let (mut n, mut on, mut hesitant) = (0usize, 0usize, 0usize);
+        for e in self.history.iter().flatten() {
+            if let Some(slot) = held.get_mut(n) {
+                *slot = e.evidence;
+                n += 1;
+            }
+            if e.evidence > EVENT_ON {
+                on += 1;
+                hesitant += usize::from(e.hesitant);
+            }
+        }
+        if n < FLAT_WIN_AGREE {
+            return (0.0, None);
+        }
+        let held = &mut held[..n];
+        held.sort_unstable_by(|a, b| b.total_cmp(a));
+        let score = held.get(FLAT_WIN_AGREE - 1).copied().unwrap_or(0.0);
+        let kind = (score > EVENT_ON).then_some(if 2 * hesitant >= on {
+            LowArousalKind::HesitantLow
+        } else {
+            LowArousalKind::FluentLow
+        });
+        (score, kind)
+    }
+
+    /// One step; returns the low-arousal score and kind, `None` when not measured (not read,
+    /// or the speaker has too little speech so far).
+    fn step(&mut self, x: &FlatInputs) -> Option<FlatOut> {
+        let history = self.speech_s >= FLAT_MIN_SPEECH_S;
+        if x.speech_s.is_finite() && x.speech_s > 0.0 {
+            self.speech_s += x.speech_s;
+        }
+        if let Some(a) = x.arousal.filter(|a| x.read && a.is_finite()) {
+            self.win.arousal_sum += f64::from(a);
+            self.win.arousal_n += 1;
+        }
+        let peak = self.peak();
+        let now = x.stress.filter(|v| x.read && v.is_finite());
+        self.stress.push(now.unwrap_or(f32::NAN));
+        let (windows_raw, kind) = self.windows_score();
+        let (windows, drop_ev) = if !x.read {
+            (self.last_windows, self.last_drop)
+        } else if history {
+            (windows_raw.min(x.gates()), x.drop_evidence(peak))
+        } else {
+            (0.0, 0.0)
+        };
+        self.last_windows = windows;
+        self.last_drop = drop_ev;
+        let drop_score = self.drop_score(drop_ev);
+        let score = windows.max(drop_score).clamp(0.0, 1.0);
+        let kind = kind.filter(|_| windows > EVENT_ON);
+        (x.read && history).then_some(FlatOut { score, kind })
     }
 
     /// The highest tracked stress held, when any step was read.
@@ -636,44 +1140,9 @@ impl FlatDetector {
             .reduce(f32::max)
     }
 
-    /// The sustained score: the hold gate times the mean held evidence.
-    fn sustained_score(&self) -> f32 {
-        let (mut n, mut sum) = (0usize, 0.0f64);
-        for &e in self.evidence.held() {
-            if e > EVENT_ON {
-                n += 1;
-                sum += f64::from(e);
-            }
-        }
-        if n == 0 {
-            return 0.0;
-        }
-        let held_s = count_f64(n) * self.hop_s;
-        let gate = ((held_s - (FLAT_HOLD_S - FLAT_HOLD_RAMP_S)) / (2.0 * FLAT_HOLD_RAMP_S))
-            .clamp(0.0, 1.0);
-        crate::narrow(gate.min(sum / count_f64(n)))
-    }
-
-    /// One step; returns the low-arousal score, `None` when not measured (not read, or the
-    /// speaker has too little speech so far).
-    fn step(&mut self, x: &FlatInputs) -> Option<f32> {
-        let history = self.speech_s >= FLAT_MIN_SPEECH_S;
-        if x.speech_s.is_finite() && x.speech_s > 0.0 {
-            self.speech_s += x.speech_s;
-        }
-        let peak = self.peak();
-        let now = x.stress.filter(|v| x.read && v.is_finite());
-        self.stress.push(now.unwrap_or(f32::NAN));
-        let (sustained, drop_ev) = if !x.read {
-            (self.last, self.last_drop)
-        } else if history {
-            (x.sustained(), x.drop_evidence(peak))
-        } else {
-            (0.0, 0.0)
-        };
-        self.last = sustained;
-        self.last_drop = drop_ev;
-        self.evidence.push(sustained);
+    /// The drop score of a step with drop evidence `drop_ev`: capped at 0.5 until the
+    /// evidence has stayed above 0.5 for [`FLAT_DROP_HOLD_S`].
+    fn drop_score(&mut self, drop_ev: f32) -> f32 {
         if drop_ev > EVENT_ON {
             self.drop_steps = self.drop_steps.saturating_add(1);
         } else {
@@ -681,13 +1150,11 @@ impl FlatDetector {
         }
         // whole steps times the step length (with a tolerance), so 10 steps of 100 ms are 1 s
         let drop_held = count_f64(self.drop_steps) * self.hop_s >= FLAT_DROP_HOLD_S - 1e-9;
-        let drop_score = if drop_held {
+        if drop_held {
             drop_ev
         } else {
             drop_ev.min(EVENT_ON)
-        };
-        let score = self.sustained_score().max(drop_score).clamp(0.0, 1.0);
-        (x.read && history).then_some(score)
+        }
     }
 }
 
@@ -814,6 +1281,8 @@ struct Shared {
     fuzzy: FuzzyEngine<'static>,
     /// `cos` and `sin` of `2 pi m / MOD_FRAMES`.
     twiddle: [[f32; 2]; MOD_FRAMES],
+    /// Seconds of speech in each speaker's low-arousal reference.
+    flat_ref_s: f64,
 }
 
 impl Shared {
@@ -830,6 +1299,7 @@ impl Shared {
             frames,
             fuzzy: deviation::engine(),
             twiddle,
+            flat_ref_s: LOW_AROUSAL_REFERENCE_S,
         }
     }
 
@@ -1070,6 +1540,8 @@ struct Analysis {
     scratch: Vec<f32>,
     /// The low vocal arousal detector.
     flat: FlatDetector,
+    /// Call time of the latest voiced frame of any other speaker, as of the current push, ms.
+    other_end_ms: Option<u64>,
 }
 
 /// One speaker: its two front ends, their join and its analysis (split so all can be
@@ -1149,6 +1621,7 @@ impl Speaker {
                 db_ring: Ring::new(MOD_FRAMES),
                 scratch: Vec::with_capacity(RANGE_FRAMES),
                 flat: FlatDetector::new(shared.frames, shared.hop_s()),
+                other_end_ms: None,
             },
         }
     }
@@ -1194,7 +1667,8 @@ impl Analysis {
             self.acc.syll_hz = m.syll_hz.filter(|hz| hz.is_finite());
         }
         let event = event_active(&ev);
-        if self.policy(event) {
+        let learn = self.policy(event);
+        if learn {
             self.baseline.update(f);
         } else if !event && self.frozen && below_median(&self.baseline, f) {
             // Asymmetric learning (research/arousal-stress.md: blocks below the baseline
@@ -1227,6 +1701,16 @@ impl Analysis {
             .saturating_mul(samples_per_ms())
             .saturating_add(stream_end)
             .saturating_sub(samples_before);
+        self.flat.frame(
+            f,
+            &FlatFrame {
+                learn,
+                restricted: ev.restricted > EVENT_ON,
+                t_ms: self.acc.end_sample / samples_per_ms(),
+                other_end_ms: self.other_end_ms,
+                ref_target_s: shared.flat_ref_s,
+            },
+        );
         if self.acc.frames < shared.frames {
             return None;
         }
@@ -1294,9 +1778,6 @@ impl Analysis {
             read: outcome.is_some(),
             speech_s: f64::from(st.speech) * shared.hop_s(),
             range_dev_st: dev.cues.pitch_range_dev_st,
-            rate_z: dev.cues.rate_dev_z,
-            pause_dev: dev.pause_dev,
-            loudness_dev_db: dev.cues.loudness_dev_db,
             voicing: st.voicing_speech,
             restricted: ev.restricted,
             arousal: self.arousal.value(),
@@ -1413,9 +1894,11 @@ impl Analysis {
         cues: Cues,
         ev: EventScores,
         outcome: Option<&Outcome>,
-        flat: Option<f32>,
+        flat: Option<FlatOut>,
     ) -> (Frame, Step) {
         let flat = flat.filter(|_| outcome.is_some());
+        let low_arousal_kind = flat.and_then(|out| out.kind);
+        let flat = flat.map(|out| out.score);
         let stress = self.stress.value().filter(|_| outcome.is_some());
         let band = match (self.stress.value(), self.stress.std()) {
             (Some(value), Some(sd)) => Some(widen(value, sd, self.half_lo, self.half_hi)),
@@ -1449,6 +1932,7 @@ impl Analysis {
             events: ev,
             restricted_speech: ev.restricted > EVENT_ON || constrained > EVENT_ON,
             low_arousal: flat,
+            low_arousal_kind,
             third_party: false,
             fired,
         };
@@ -1619,6 +2103,26 @@ impl Engine {
         self.third_party.insert(speaker);
     }
 
+    /// Sets how much of each speaker's own early speech forms the low-arousal reference, in
+    /// seconds of speech ([`LOW_AROUSAL_REFERENCE_S`] by default; research proposes 30 to 60 s;
+    /// clamped to 10 to 120 s, a non-finite value restores the default). Best called before
+    /// the first push; a reference that already holds more is kept, a shorter one keeps
+    /// growing to the new length.
+    pub fn set_low_arousal_reference_s(&mut self, seconds: f64) {
+        self.shared.flat_ref_s = if seconds.is_finite() {
+            seconds.clamp(FLAT_REF_RANGE_S.0, FLAT_REF_RANGE_S.1)
+        } else {
+            LOW_AROUSAL_REFERENCE_S
+        };
+    }
+
+    /// The seconds of speech in each speaker's low-arousal reference (see
+    /// [`Engine::set_low_arousal_reference_s`]).
+    #[must_use]
+    pub fn low_arousal_reference_s(&self) -> f64 {
+        self.shared.flat_ref_s
+    }
+
     /// Whether `speaker` was marked with [`Engine::mark_third_party`].
     #[must_use]
     pub fn is_third_party(&self, speaker: u32) -> bool {
@@ -1649,6 +2153,12 @@ impl Engine {
         } = self;
         let shared: &Shared = shared;
         let third = third_party.contains(&speaker);
+        // the latest voiced frame of the other side, for the turn latency of this speaker
+        let other_end = speakers
+            .iter()
+            .filter(|(id, _)| **id != speaker && !third_party.contains(*id))
+            .filter_map(|(_, sp)| sp.an.flat.last_voiced_ms())
+            .max();
         let sp = speakers
             .entry(speaker)
             .or_insert_with(|| Speaker::new(speaker, shared));
@@ -1659,6 +2169,7 @@ impl Engine {
             pending,
             an,
         } = sp;
+        an.other_end_ms = other_end;
         let before = an.samples_in;
         for part in samples.chunks(JOIN_SAMPLES) {
             prosody.push(part, |f| {
@@ -1670,6 +2181,7 @@ impl Engine {
                     if third {
                         frame.third_party = true;
                         frame.low_arousal = None;
+                        frame.low_arousal_kind = None;
                         if third_party_last_ms.is_none_or(|last| frame.t_ms > last) {
                             *third_party_last_ms = Some(frame.t_ms);
                             score.push(&third_party_step(&step, frame.events.shout));
@@ -1740,7 +2252,10 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::{FlatDetector, FlatInputs};
+    use super::{
+        FlatDetector, FlatInputs, LOW_AROUSAL_REFERENCE_S, LowArousalKind, Reference,
+        WindowEvidence, WindowStats, window_evidence,
+    };
 
     /// 100 ms steps.
     const HOP: f64 = 0.1;
@@ -1755,9 +2270,6 @@ mod tests {
             read: true,
             speech_s: HOP,
             range_dev_st: Some(0.0),
-            rate_z: Some(0.0),
-            pause_dev: Some(0.0),
-            loudness_dev_db: Some(0.0),
             voicing: 0.9,
             restricted: 0.0,
             arousal: Some(0.5),
@@ -1765,18 +2277,189 @@ mod tests {
         }
     }
 
-    /// Narrow range and many more pauses than usual, low arousal.
-    fn flat() -> FlatInputs {
-        FlatInputs {
-            range_dev_st: Some(-4.0),
-            pause_dev: Some(0.3),
-            arousal: Some(0.35),
-            ..usual()
+    /// A window of the speaker's usual, lively speech: 2.2 st of pitch SD, 6 st of range,
+    /// 5 nuclei per second of phonation, few pauses, ten seconds of speech.
+    fn usual_window() -> WindowStats {
+        WindowStats {
+            sd: 2.2,
+            range: 6.0,
+            artic: Some(5.0),
+            pause: 0.05,
+            latency_sum: 0.0,
+            latency_n: 0,
+            arousal: Some(0.5),
+            learn_share: 1.0,
+            restricted_share: 0.0,
+            speech_s: 10.0,
         }
     }
 
+    fn usual_reference() -> Reference {
+        Reference {
+            sd: 2.2,
+            range: 6.0,
+            artic: Some(5.0),
+            pause: 0.05,
+            latency: None,
+            arousal: Some(0.5),
+        }
+    }
+
+    /// Slower (0.6 x), many more pauses (0.45), a flat and narrow melody, low arousal.
+    fn hesitant_window() -> WindowStats {
+        WindowStats {
+            sd: 0.4,
+            range: 1.0,
+            artic: Some(3.0),
+            pause: 0.45,
+            arousal: Some(0.4),
+            speech_s: 5.5,
+            ..usual_window()
+        }
+    }
+
+    /// Slower (0.6 x) and flat, without more pauses.
+    fn fluent_window() -> WindowStats {
+        WindowStats {
+            pause: 0.05,
+            speech_s: 10.0,
+            ..hesitant_window()
+        }
+    }
+
+    fn ev(x: &WindowStats) -> WindowEvidence {
+        window_evidence(x, &usual_reference())
+    }
+
+    #[test]
+    fn window_evidence_needs_timing_and_takes_pitch_as_support() {
+        assert!(ev(&usual_window()).evidence < 0.01);
+        let hesitant = ev(&hesitant_window());
+        assert!(hesitant.evidence > 0.99, "{hesitant:?}");
+        assert!(hesitant.hesitant);
+        let fluent = ev(&fluent_window());
+        assert!(fluent.evidence > 0.99, "{fluent:?}");
+        assert!(!fluent.hesitant);
+        // timing alone (slower, usual melody): at most the on threshold, never above
+        let slow = WindowStats {
+            artic: Some(3.0),
+            ..usual_window()
+        };
+        let slow_ev = ev(&slow).evidence;
+        assert!((0.45..=0.5).contains(&slow_ev), "{slow_ev}");
+        // pitch alone (flat melody at the usual tempo): nothing
+        let flat_only = WindowStats {
+            sd: 0.4,
+            range: 1.0,
+            ..usual_window()
+        };
+        assert!(ev(&flat_only).evidence < 0.01);
+        // at the proposal's thresholds each membership is one half
+        let at_rate = WindowStats {
+            artic: Some(5.0 * 0.85),
+            sd: 0.4,
+            ..usual_window()
+        };
+        assert!((ev(&at_rate).evidence - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn window_evidence_is_vetoed_by_an_arousal_rise_or_a_whisper() {
+        let aroused = WindowStats {
+            arousal: Some(0.7),
+            ..hesitant_window()
+        };
+        assert!(ev(&aroused).evidence < 0.01);
+        let whispered = WindowStats {
+            restricted_share: 1.0,
+            ..hesitant_window()
+        };
+        assert!(ev(&whispered).evidence < 0.01);
+    }
+
+    #[test]
+    fn turn_latency_is_a_hesitation_cue() {
+        let base = Reference {
+            latency: Some(0.4),
+            ..usual_reference()
+        };
+        let late = WindowStats {
+            sd: 0.4,
+            latency_sum: 3.0,
+            latency_n: 3,
+            ..usual_window()
+        };
+        let e = window_evidence(&late, &base);
+        assert!(e.evidence > 0.99, "{e:?}");
+        assert!(e.hesitant);
+        // without a reference latency the cue is not measured
+        assert!(window_evidence(&late, &usual_reference()).evidence < 0.01);
+    }
+
+    /// Feeds `n` windows of `w` as closed windows with the default reference length.
+    fn windows(d: &mut FlatDetector, w: WindowStats, n: usize) {
+        for _ in 0..n {
+            d.close_window(w, LOW_AROUSAL_REFERENCE_S);
+        }
+    }
+
+    #[test]
+    fn three_of_four_windows_and_a_frozen_reference() {
+        let mut d = detector();
+        windows(&mut d, usual_window(), 3);
+        assert_eq!(d.reference.windows.len(), 3);
+        assert!(d.reference.is_full(LOW_AROUSAL_REFERENCE_S));
+        assert!(d.windows_score().0 < 0.01);
+        windows(&mut d, hesitant_window(), 2);
+        assert!(
+            d.windows_score().0 < 0.01,
+            "two flat windows are not enough"
+        );
+        windows(&mut d, usual_window(), 1);
+        windows(&mut d, hesitant_window(), 1);
+        // flat, flat, usual, flat: three of the last four
+        let (score, kind) = d.windows_score();
+        assert!(score > 0.99, "{score}");
+        assert_eq!(kind, Some(LowArousalKind::HesitantLow));
+        // the reference never took the flat windows
+        assert_eq!(d.reference.windows.len(), 3);
+        // two failing windows in a row clear it
+        windows(&mut d, usual_window(), 2);
+        assert!(d.windows_score().0 < 0.01);
+        assert!(d.windows_score().1.is_none());
+    }
+
+    #[test]
+    fn fluent_low_when_no_hesitation_cue_fired() {
+        let mut d = detector();
+        windows(&mut d, usual_window(), 3);
+        windows(&mut d, fluent_window(), 3);
+        assert_eq!(d.windows_score().1, Some(LowArousalKind::FluentLow));
+    }
+
+    #[test]
+    fn a_window_compared_early_uses_the_reference_so_far() {
+        // reference of 60 s: the first window is the reference so far, the next ones are
+        // compared with it and the flat ones are kept out
+        let mut d = detector();
+        d.close_window(usual_window(), 60.0);
+        for _ in 0..3 {
+            d.close_window(hesitant_window(), 60.0);
+        }
+        assert!(d.windows_score().0 > 0.99);
+        assert_eq!(d.reference.windows.len(), 1);
+        // a distressed window (baselines frozen) is not reference either
+        let mut e = detector();
+        let stressed = WindowStats {
+            learn_share: 0.1,
+            ..usual_window()
+        };
+        e.close_window(stressed, 60.0);
+        assert!(e.reference.windows.is_empty());
+    }
+
     fn run(d: &mut FlatDetector, x: &FlatInputs, steps: usize) -> Vec<Option<f32>> {
-        (0..steps).map(|_| d.step(x)).collect()
+        (0..steps).map(|_| d.step(x).map(|out| out.score)).collect()
     }
 
     fn max_of(v: &[Option<f32>]) -> f32 {
@@ -1784,79 +2467,45 @@ mod tests {
     }
 
     #[test]
-    fn usual_voice_never_reads_flat() {
+    fn steps_report_after_ten_seconds_and_gate_the_windows_score() {
         let mut d = detector();
-        let out = run(&mut d, &usual(), 400);
+        let out = run(&mut d, &usual(), 150);
         assert!(
             out[..99].iter().all(Option::is_none),
             "measured before 10 s"
         );
         assert!(out[101..].iter().all(Option::is_some));
-        assert!(max_of(&out) < 0.01, "{}", max_of(&out));
-    }
-
-    #[test]
-    fn sustained_flat_needs_history_and_a_hold() {
-        // flat from the very first step: nothing until 10 s of speech, then 3 s of hold
-        let mut d = detector();
-        let out = run(&mut d, &flat(), 200);
-        assert!(out[..99].iter().all(Option::is_none));
-        assert!(max_of(&out[..129]) <= 0.5, "{}", max_of(&out[..129]));
-        assert!(out[150..].iter().all(|v| v.is_some_and(|f| f > 0.9)));
-    }
-
-    #[test]
-    fn flat_after_usual_voice_rises_after_three_seconds() {
-        let mut d = detector();
-        run(&mut d, &usual(), 150);
-        let out = run(&mut d, &flat(), 60);
-        assert!(max_of(&out[..29]) <= 0.5, "{}", max_of(&out[..29]));
-        assert!(out[31].is_some_and(|f| f > 0.5), "{:?}", out[31]);
-        assert!(out[50..].iter().all(|v| v.is_some_and(|f| f > 0.9)));
-        // back to the usual voice: off once fewer than 3 s of the last 5 s are flat
-        let back = run(&mut d, &usual(), 60);
-        assert!(back[40..].iter().all(|v| v.is_some_and(|f| f < 0.01)));
-    }
-
-    #[test]
-    fn pauses_carry_the_evidence_and_are_not_measured() {
-        let mut d = detector();
-        run(&mut d, &usual(), 150);
-        run(&mut d, &flat(), 20);
+        assert!(max_of(&out) < 0.01);
+        windows(&mut d, usual_window(), 3);
+        windows(&mut d, hesitant_window(), 3);
+        let on = d.step(&usual()).expect("measured");
+        assert!(on.score > 0.99);
+        assert_eq!(on.kind, Some(LowArousalKind::HesitantLow));
+        // a whisper step or an aroused step never reads flat
+        for x in [
+            FlatInputs {
+                voicing: 0.1,
+                restricted: 0.9,
+                ..usual()
+            },
+            FlatInputs {
+                arousal: Some(0.8),
+                ..usual()
+            },
+        ] {
+            let out = d.step(&x).expect("measured");
+            assert!(out.score < 0.01, "{x:?}: {out:?}");
+            assert!(out.kind.is_none());
+        }
+        // a pause is not measured and carries the state
         let pause = FlatInputs {
             read: false,
             speech_s: 0.0,
             ..usual()
         };
-        let quiet = run(&mut d, &pause, 15);
-        assert!(quiet.iter().all(Option::is_none));
-        // 2 s of evidence and 1.5 s of pause carry it: the hold is reached on resuming
-        let out = run(&mut d, &flat(), 2);
-        assert!(out[1].is_some_and(|f| f > 0.5), "{out:?}");
-    }
-
-    #[test]
-    fn whisper_and_aroused_voices_are_not_flat() {
-        let whisper = FlatInputs {
-            voicing: 0.1,
-            range_dev_st: None,
-            restricted: 0.9,
-            ..flat()
-        };
-        let aroused = FlatInputs {
-            arousal: Some(0.8),
-            ..flat()
-        };
-        let wide = FlatInputs {
-            range_dev_st: Some(0.5),
-            ..flat()
-        };
-        for x in [whisper, aroused, wide] {
-            let mut d = detector();
-            run(&mut d, &usual(), 150);
-            let out = run(&mut d, &x, 100);
-            assert!(max_of(&out) < 0.01, "{x:?}: {}", max_of(&out));
-        }
+        assert!(d.step(&usual()).is_some_and(|out| out.score > 0.99));
+        assert!(d.step(&pause).is_none());
+        assert!(d.holds_back());
     }
 
     #[test]
@@ -1869,17 +2518,19 @@ mod tests {
             ..usual()
         };
         run(&mut d, &high, 30);
-        // abrupt: narrowed range (-1.5 st, not enough for the sustained path), usual rate and
-        // pauses, stress tracked down to 30
+        // abrupt: narrowed range, stress tracked down to 30
         let after = FlatInputs {
             stress: Some(30.0),
             range_dev_st: Some(-1.5),
             arousal: Some(0.45),
             ..usual()
         };
-        let out = run(&mut d, &after, 40);
+        let steps: Vec<_> = (0..40).map(|_| d.step(&after)).collect();
+        let out: Vec<Option<f32>> = steps.iter().map(|s| s.map(|o| o.score)).collect();
         assert!(max_of(&out[..9]) <= 0.5, "{}", max_of(&out[..9]));
         assert!(out[10].is_some_and(|f| f > 0.5), "{:?}", out[10]);
+        // the drop path sets no kind
+        assert!(steps.iter().flatten().all(|s| s.kind.is_none()));
         // the peak leaves the 10 s window: the drop path ends
         let late = run(&mut d, &after, 80);
         assert!(late[70..].iter().all(|v| v.is_some_and(|f| f < 0.01)));
