@@ -24,6 +24,14 @@ All notable changes to magpie are listed here. The format follows
 
 ### Documentation
 
+- **eval2b** (docs/evaluation.md): `train/build_eval2.py` now labels a BERSt chunk not judged a
+  shout as normal effort only when it is the first chunk of its recording (the actors spoke,
+  raised the voice, then shouted); later ones are a raised voice (45 for a neutral or joyful
+  prompt, 60 for anger, fear or sadness, never calm). `--berst-binary-effort` rebuilds the old
+  set. Same engine, phone channel: false peaks 305 of 896 (eval2) and 206 of 872 (eval2b).
+- **Round 20, measured** (docs/calibration.md): the scream plateau as a stress cue (gated or
+  capped) and the pitch speaker check for low voices under the phone band; nothing shipped.
+
 - **Pitch-free and sadness cues, measured** (docs/calibration.md, research note
   research/pitch-free-and-sadness-cues.md): spectral flux, a pitch-free effort term for steps
   without a pitch reading, the low-band energy share, CPPS over all speech frames, the voiced

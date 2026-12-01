@@ -106,6 +106,8 @@ the staged calls; 59 of the 86 calls have two speakers.
 | the same at high intensity | strong | 75 | strong |
 | the same at unspecified intensity (CREMA-D other sentences, Emo-DB, Thorsten angry) | normal | 60 | strong |
 | BERSt prompted anger, fear or sadness at normal effort | low | 45 | other |
+| BERSt raised voice not judged a shout (eval2b), neutral or joy | `raised`, normal (`affect` keeps the prompt) | 45 | other |
+| BERSt raised voice not judged a shout (eval2b), anger, fear or sadness | medium | 60 | other |
 | shouted (BERSt `shout`), any prompted affect | the affect when it is anger, fear or sadness, else `shout`; strong; `shout: true` | 80 | strong (other for a non-distress affect) |
 | screamed (no source labels screams yet) | `scream`, peak, `scream: true` | 90 | as shouted |
 | sleepy (Thorsten) | sleepy, `low_arousal: true` | 15 | other |
@@ -121,10 +123,46 @@ output directory holds `calls/<name>.wav` (16-bit mono at the corpus' own rate; 
 resamples) and `calls/<name>.json`, plus `set.json` with the mapping, every call's duration,
 turns and SHA-256 checksums, and the totals, so a rebuilt set can be checked byte for byte.
 
+### eval2b: BERSt effort from the recording order
+
+The actors of BERSt said each phrase at three prompted levels in one recording, in order:
+speak, raise the voice, shout. The recording is cut into chunks, and the corpus labels each
+chunk only `shout` or `no-shout` (perceived). eval2 took every `no-shout` chunk as normal
+effort, so the raised level of a neutral or joyful phrase was a calm turn. In the test split
+the second chunk of a recording labelled no-shout, no-shout, shout is 6.5 dB louder than the
+first (median, same recording and phone position), and the engine read those calm turns about
+5 semitones over the speaker's usual pitch with the shout detector often on: 70 of 81 such
+neutral turns held a reading above 60, against 38 of 115 first chunks.
+
+`build_eval2.py` therefore builds **eval2b** by default: a `no-shout` chunk is normal effort
+only as the first chunk of its recording; a later one is `raised` (the table above: 45 for a
+neutral or joyful prompt, 60 for anger, fear or sadness, class other either way). A recording
+that starts with a shout (13 of 176 three-chunk recordings in the test split; the later chunks
+are then 1 to 2 dB quieter) also gets `raised` on its later chunks, which takes them out of
+the calm class rather than adding to it. Call takers speak only first-chunk neutral clips.
+Everything else is built as before; `--berst-binary-effort` rebuilds eval2 byte for byte (its
+`set.json` checksums match). eval2b has 86 calls and 1,785 turns (872 calm, 514 strong); one
+BERSt call loses its call taker. Both sets are reported while eval2 results exist to compare
+with; a change is judged on the same set as its baseline.
+
+| Phone channel, same engine | eval2 | eval2b |
+|---|---:|---:|
+| calm / strong mean | 45.1 / 59.6 | 41.7 / 59.7 |
+| separation (lag-aware) | 14.5 (16.3) | 18.0 (19.5) |
+| turn stress error | 21.0 | 18.9 |
+| false peaks | 305 / 896 | 206 / 872 |
+| call-score error | 8.81 | 9.51 |
+| bands | 62 / 86 | 60 / 86 |
+| strong turns read as calm | 1 / 514 | 1 / 514 |
+| BERSt calm mean, false peaks | 50.2, 161 / 246 | 37.6, 62 / 222 |
+
+The call-score error rises because the expected scores of the BERSt calls change with the
+labels (BERSt call error 2.6 to 5.9), not because the engine does.
+
 ### Running it
 
 ```sh
-python3 -I train/build_eval2.py <data root> <eval2 dir>
+python3 -I train/build_eval2.py <data root> <eval2b dir>   # add --berst-binary-effort for eval2
 magpie-cli eval2 --set <eval2 dir> --phone phone \
     --staged-labels LABELS --staged-audio AUDIO --json after.json [--baseline before.json]
 ```
@@ -213,9 +251,9 @@ decide by themselves. `magpie-cli eval2 --baseline` applies the rule (`eval::com
   calibration changes ([calibration](calibration.md#method)); the Emo-DB, BERSt test and the
   Thorsten sentences used here were not.
 - **BERSt.** Each recording has its own phone position (in a pocket, metres away), so the level
-  jumps between recordings of one call for reasons other than stress; its shout label is
-  binary, so the raised-voice middle chunk counts as normal effort; 44.1 kHz recordings are
-  left out (a call keeps one sample rate).
+  jumps between recordings of one call for reasons other than stress; 44.1 kHz recordings are
+  left out (a call keeps one sample rate). Its shout label is binary: in eval2 every chunk not
+  judged a shout counts as normal effort, including the raised level; eval2b fixes that (see above).
 
 ## Phone-channel evaluation
 

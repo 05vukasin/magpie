@@ -18,10 +18,13 @@ Only speakers and sentences that no fit has seen are used:
   ``train/build_sets.py``; neutral, anger, fear and sadness, the items flagged ambiguous in 2.0
   left out.
 * BERSt (Tuttosi et al. 2025, CC BY 4.0): the corpus' own test speakers. Each recording is one
-  phrase said at rising effort, cut into chunks labelled ``no-shout`` or ``shout``; a call
-  plays whole recordings (normal effort, then the shout), prompted affects neutral, joy, anger,
-  fear and sadness. Only 48 kHz recordings (a call keeps one sample rate; the WAV reader of
-  magpie-cli resamples it).
+  phrase said at three prompted levels in order (speak, raise the voice, shout), cut into
+  chunks labelled ``no-shout`` or ``shout``; a call plays whole recordings, prompted affects
+  neutral, joy, anger, fear and sadness. The shout label is binary, so the raised level reads
+  ``no-shout``: only the first chunk of a recording is normal effort; a later chunk labelled
+  ``no-shout`` is ``raised`` (``--berst-binary-effort`` restores the first mapping, normal
+  effort for every ``no-shout`` chunk, the set built before this change). Only 48 kHz
+  recordings (a call keeps one sample rate; the WAV reader of magpie-cli resamples it).
 * Thorsten-Voice emotional v02 (Mueller and Kreutz 2021, CC0): one speaker; sentences NOT in
   the vocal event check (which uses every third sentence in id order). Calls of 30 s or more
   of neutral reading, then 45 s or more of one style (angry, sleepy or whispered), then a short
@@ -32,6 +35,8 @@ Expected stress (a documented mapping, not a measurement; see docs/evaluation.md
     neutral 15, happy / joy at low intensity or normal effort 20,
     anger, fear, sadness: low 45, medium 60, high 75, unspecified intensity 60,
     BERSt prompted anger, fear or sadness at normal effort 45,
+    BERSt raised voice (not shouted): neutral or joy 45 (emotion ``raised``, class other),
+    anger, fear or sadness 60 (medium),
     shouted 80, screamed 90 (any prompted affect),
     sleepy 15 (flagged low_arousal), whispered 45 (flagged restricted).
 
@@ -54,7 +59,7 @@ recordings in a fixed pseudo-random order (``episodes``) and Thorsten calls are
 
 Usage (standard library only; run with ``python3 -I``):
 
-    python3 -I train/build_eval2.py <data root> <out dir>
+    python3 -I train/build_eval2.py <data root> <out dir> [--berst-binary-effort]
 
 ``<data root>`` holds ``crema-d/``, ``emodb/``, ``berst/`` and ``thorsten-emotional/`` as
 described in their manifests. The output directory gets ``calls/<name>.wav`` (16-bit mono,
@@ -90,6 +95,8 @@ STRESS = {
     "HI": 75,
     "XX": 60,
     "effort-normal": 45,
+    "raised-calm": 45,
+    "effort-raised": 60,
     "shout": 80,
     "scream": 90,
     "sleepy": 15,
@@ -118,9 +125,20 @@ def map_label(emotion, level="XX", effort=None):
     """The turn label fields of one clip, or None when the clip is not used.
 
     ``emotion``: neutral, happy, joy, anger, fear, sadness, sleepy or whisper.
-    ``level``: LO, MD, HI or XX (unspecified). ``effort``: None, ``no-shout``, ``shout`` or
-    ``scream`` (BERSt). Returns emotion, intensity, expected_stress, level and the flags.
+    ``level``: LO, MD, HI or XX (unspecified). ``effort``: None, ``no-shout``, ``raised``,
+    ``shout`` or ``scream`` (BERSt). Returns emotion, intensity, expected_stress, level and the
+    flags.
     """
+    if effort == "raised":
+        # A raised voice that was not judged a shout: not calm speech, not shouting.
+        if emotion in DISTRESS:
+            return {"emotion": emotion, "intensity": "medium",
+                    "expected_stress": STRESS["effort-raised"], "level": "raised"}
+        if emotion in ("neutral", "happy", "joy"):
+            return {"emotion": "raised", "intensity": "normal",
+                    "expected_stress": STRESS["raised-calm"], "level": "raised",
+                    "affect": emotion}
+        return None
     if effort in ("shout", "scream"):
         out = {
             "emotion": emotion if emotion in DISTRESS else effort,
@@ -430,7 +448,19 @@ def chunk_no(file_name):
     return int(tag) if tag.isdigit() else ord(tag[0]) - ord("a")
 
 
-def berst_speakers(root):
+def berst_effort(shout_level, position, binary=False):
+    """The effort of a BERSt chunk from its binary label and its position in the recording.
+
+    The actors said each phrase at three prompted levels in order (speak, raise the voice,
+    shout); the label marks only the chunks judged a shout. So a ``no-shout`` chunk is normal
+    effort only as the first chunk of its recording, and ``raised`` later (``binary``: the
+    first mapping, normal effort for every ``no-shout`` chunk)."""
+    if shout_level == "shout" or binary or position == 0:
+        return shout_level
+    return "raised"
+
+
+def berst_speakers(root, binary=False):
     """{speaker: (sex, [[clip] per recording, chunk order])} of the BERSt test speakers,
     48 kHz recordings whose prompted affect is used and whose every chunk is labelled."""
     base = os.path.join(root, "berst", "files", "berst-data", "test")
@@ -448,7 +478,7 @@ def berst_speakers(root):
             continue
         clips = []
         ok = True
-        for r in rows:
+        for pos, r in enumerate(rows):
             level = r["shout_level"].strip()
             if level not in ("shout", "no-shout"):
                 ok = False
@@ -459,7 +489,8 @@ def berst_speakers(root):
                 ok = False
                 break
             cid = "berst-%s-%s-%02d" % (user[5:13], audio_id[11:19], chunk_no(r["file_name"]))
-            clips.append(clip(path, cid, map_label(affect, effort=level), rate, frames))
+            lab = map_label(affect, effort=berst_effort(level, pos, binary))
+            clips.append(clip(path, cid, lab, rate, frames))
         if ok and clips:
             out.setdefault(user, (sexes[user], []))[1].append(clips)
     return out
@@ -712,9 +743,12 @@ def summary(labels, calls_dir):
 
 
 def main():
-    if len(sys.argv) != 3:
+    args = sys.argv[1:]
+    binary = "--berst-binary-effort" in args
+    args = [a for a in args if a != "--berst-binary-effort"]
+    if len(args) != 2:
         sys.exit(__doc__)
-    root, out = sys.argv[1], sys.argv[2]
+    root, out = args
     calls_dir = os.path.join(out, "calls")
     os.makedirs(calls_dir, exist_ok=True)
     labels = []
@@ -724,7 +758,7 @@ def main():
     labels += build_clip_corpus(emodb_speakers(root), "emodb",
                                 "Emo-DB 2.0 held-out speakers (synthetic call)", calls_dir,
                                 MIN_CALL_S)
-    labels += build_berst(berst_speakers(root), calls_dir, MIN_CALL_S)
+    labels += build_berst(berst_speakers(root, binary), calls_dir, MIN_CALL_S)
     labels += build_thorsten(root, calls_dir, MIN_CALL_S)
     written = {n + ext for n, _ in labels for ext in (".wav", ".json")}
     stale = sorted(f for f in os.listdir(calls_dir) if f not in written)
@@ -732,7 +766,9 @@ def main():
         print(f"warning: {f} is not part of this set (left from an earlier run?)")
     calls, total = summary(labels, calls_dir)
     with open(os.path.join(out, "set.json"), "w", encoding="utf-8") as f:
-        json.dump({"stress_mapping": STRESS, "clip_gap_s": CLIP_GAP_S, "turn_gap_s": TURN_GAP_S,
+        mapping = {k: v for k, v in STRESS.items()
+                   if not (binary and k in ("raised-calm", "effort-raised"))}
+        json.dump({"stress_mapping": mapping, "clip_gap_s": CLIP_GAP_S, "turn_gap_s": TURN_GAP_S,
                    "calls": calls, "total": total}, f, indent=1)
         f.write("\n")
     print(json.dumps(total, indent=1))
