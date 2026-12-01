@@ -276,6 +276,20 @@ fn event_onsets_are_counted_per_speaker() {
     let counts = count_event_onsets(frames.iter().map(|(s, e)| (*s, e)));
     assert_eq!((counts.cry, counts.shout, counts.scream), (2, 1, 0));
 
+    // a score held at exactly 0.5 (a shout or scream whose hold time runs) is not an event
+    let scream = |v: f32| EventScores {
+        scream: v,
+        ..EventScores::default()
+    };
+    let pending = [
+        (0, scream(0.5)),
+        (0, scream(0.2)),
+        (0, scream(0.5)),
+        (0, scream(0.7)),
+    ];
+    let counts = count_event_onsets(pending.iter().map(|(s, e)| (*s, e)));
+    assert_eq!(counts.scream, 1);
+
     let label = parse_label(LABEL).unwrap();
     let labelled = labelled_events(&label.turns);
     assert_eq!((labelled.cry, labelled.shout, labelled.scream), (0, 0, 1));

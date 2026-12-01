@@ -246,6 +246,26 @@
 //! therefore keeps reading flat, which is the intent: the comparison is with how they spoke
 //! earlier.
 //!
+//! # Restricted speech
+//!
+//! Each read step carries the constrained degree of the rules C1 to C4 (little voicing with
+//! syllabic modulation or a brighter spectrum; much quieter than usual while speaking or with
+//! more pauses), measured over the last second. That second also covers the edges of every
+//! sentence, where speech gives way to room tone, line noise or a codec's silence that the
+//! pause detector does not always catch (an AGC lifts room tone towards the floor margin), so
+//! on ordinary speech the degree passes 0.5 for a few steps at most sentence ends. Restricted
+//! speech means sustained whisper-like or very hushed speech, so the reported value
+//! ([`Frame::restricted_speech`], [`Reading::constrained`] and through it the call score's
+//! restricted-speech seconds and alert) is the step's degree capped by `ramp_up(share, 0.6,
+//! 0.8)`, `share` being the part of the last 3 s of read steps before this one with the degree
+//! above 0.5: about 2 s of whisper-like steps before it is reported. The restricted-speech
+//! event of [`crate::events`] is reported as it is.
+//!
+//! The never-calm guard inside the rules ([`crate::fuzzy::RuleBase::constrained_floor`])
+//! still reads the step's own degree. Taking the sustained value there too lowers the calm
+//! turns' stress but reads several times more sad and fearful acted turns as calm (their
+//! sentence ends are what keeps them out of calm today), so that needs a sadness cue first.
+//!
 //! # Third voices
 //!
 //! The engine scores every speaker it is given. An integrator who has a third voice on a
@@ -382,7 +402,9 @@ pub struct Frame {
     pub cues: Cues,
     /// Vocal event scores, 0 to 1.
     pub events: EventScores,
-    /// Possibly restricted speech (whisper, very quiet): never read as calm.
+    /// Possibly restricted speech (whisper, very quiet): the restricted-speech event, or the
+    /// constrained rules once they have held over most of the last 3 s of read steps (see
+    /// "Restricted speech" in the module docs).
     pub restricted_speech: bool,
     /// Low vocal arousal, 0 to 1 (on above 0.5): over three of the last four 10 s windows of
     /// this speaker, the speech is slower or more hesitant (timing, required) and flatter
@@ -449,6 +471,11 @@ const UPDATE_BELOW: f32 = 50.0;
 const FREEZE_AT: f32 = 60.0;
 /// Event score above which an event is active.
 const EVENT_ON: f32 = 0.5;
+/// Span of the sustained-constrained hold, frames (3 s).
+const CONSTRAINED_HOLD_FRAMES: usize = 300;
+/// Share of the read steps of the hold span with constrained above [`EVENT_ON`] at which the
+/// constrained output starts to count, and at which it fully counts.
+const CONSTRAINED_HOLD_SHARE: (f32, f32) = (0.6, 0.8);
 /// Stress tracker: the arousal preset scaled from 0..1 to 0..100.
 const STRESS_KALMAN: KalmanConfig = KalmanConfig { q: 15.0, r: 120.0 };
 /// Arousal weights of the robust z of pitch, pitch range, flatness and level.
@@ -635,6 +662,47 @@ impl Ring {
 }
 
 /// 0 at or below `edges.0`, 1 at or above `edges.1`, linear between; 0 for NaN.
+/// Whether the constrained output (rules C1 to C4) has held over the last 3 s of read steps.
+///
+/// A step's constrained degree reads the last second of the speaker's frames, so the edges of
+/// every sentence, where the speech gives way to room tone or line noise that the pause
+/// detector does not catch, look "unvoiced with syllabic modulation" (or "much quieter than
+/// usual") for a few steps. A whisper or a hushed voice is sustained, so what is reported as
+/// possibly restricted speech ([`Frame::restricted_speech`], [`Reading::constrained`]) is the
+/// step's degree capped by `ramp_up(share, 0.6, 0.8)`, with `share` the part of the last 3 s
+/// of read steps before this one whose degree was above 0.5. The never-calm guard inside the
+/// rules still reads the step's own degree (see the module docs).
+#[derive(Debug, Clone)]
+struct ConstrainedHold {
+    ring: Vec<bool>,
+    pos: usize,
+    held: usize,
+}
+
+impl ConstrainedHold {
+    fn new(step_frames: usize) -> Self {
+        let n = CONSTRAINED_HOLD_FRAMES.div_ceil(step_frames.max(1)).max(1);
+        Self {
+            ring: vec![false; n],
+            pos: 0,
+            held: 0,
+        }
+    }
+
+    /// The share of the window held, mapped to 0..1.
+    fn gate(&self) -> f32 {
+        ramp_up(ratio(self.held, self.ring.len()), CONSTRAINED_HOLD_SHARE)
+    }
+
+    /// Records a read step's constrained degree.
+    fn push(&mut self, constrained: f32) {
+        let on = constrained > EVENT_ON;
+        let old = std::mem::replace(&mut self.ring[self.pos], on);
+        self.held = self.held + usize::from(on) - usize::from(old);
+        self.pos = (self.pos + 1) % self.ring.len();
+    }
+}
+
 fn ramp_up(x: f32, edges: (f32, f32)) -> f32 {
     let (lo, hi) = edges;
     if x.is_nan() || x <= lo {
@@ -1544,6 +1612,8 @@ struct Analysis {
     last_t_ms: Option<u64>,
     half_lo: f32,
     half_hi: f32,
+    /// Whether the constrained output is sustained.
+    hold: ConstrainedHold,
     acc: StepAcc,
     /// The last second of frames, for the rule inputs.
     block: Block,
@@ -1627,6 +1697,7 @@ impl Speaker {
                 last_t_ms: None,
                 half_lo: 0.0,
                 half_hi: 0.0,
+                hold: ConstrainedHold::new(shared.frames),
                 acc: StepAcc::new(),
                 block: Block::new(),
                 f0_ring: Ring::new(RANGE_FRAMES),
@@ -1859,7 +1930,12 @@ impl Analysis {
             shout: Some(ev.shout),
         };
         let sd = self.input_sd(shared);
-        let out = shared.fuzzy.infer_band(&inputs.to_array(), &sd.to_array());
+        let mut out = shared.fuzzy.infer_band(&inputs.to_array(), &sd.to_array());
+        // the guard inside the rules read this step's degree; what is reported as possibly
+        // restricted speech is the sustained part only
+        let gate = self.hold.gate();
+        self.hold.push(out.constrained);
+        out.constrained = out.constrained.min(gate);
         if let Some(stress) = out.stress {
             self.half_lo = (stress - out.lo.unwrap_or(stress)).max(0.0);
             self.half_hi = (out.hi.unwrap_or(stress) - stress).max(0.0);
@@ -2266,9 +2342,35 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::{
-        CRY_RULE_FROM, FlatDetector, FlatInputs, LOW_AROUSAL_REFERENCE_S, LowArousalKind,
-        Reference, WindowEvidence, WindowStats, cry_rule_input, window_evidence,
+        CRY_RULE_FROM, ConstrainedHold, FlatDetector, FlatInputs, LOW_AROUSAL_REFERENCE_S,
+        LowArousalKind, Reference, WindowEvidence, WindowStats, cry_rule_input, window_evidence,
     };
+
+    #[test]
+    fn constrained_counts_only_once_sustained() {
+        // 100 ms steps: a 3 s window of 30 read steps
+        let mut hold = ConstrainedHold::new(10);
+        // sentence edges: 6 constrained steps, then ordinary speech, repeated
+        for _ in 0..5 {
+            for _ in 0..6 {
+                hold.push(0.9);
+            }
+            for _ in 0..10 {
+                hold.push(0.1);
+            }
+            assert!(hold.gate() < f32::EPSILON);
+        }
+        // a whisper: from 2.4 s of the last 3 s it fully counts
+        for _ in 0..30 {
+            hold.push(0.9);
+        }
+        assert!((hold.gate() - 1.0).abs() < f32::EPSILON);
+        // and it stops counting soon after the whisper ends
+        for _ in 0..15 {
+            hold.push(0.0);
+        }
+        assert!(hold.gate() < f32::EPSILON);
+    }
 
     #[test]
     fn crying_rule_reads_only_evidence_close_to_the_event() {

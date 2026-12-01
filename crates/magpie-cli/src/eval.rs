@@ -58,7 +58,8 @@ pub const DEFAULT_SETTLE_S: f64 = 1.0;
 /// A strong turn whose mean stress is below this was read as calm.
 pub const READ_CALM_BELOW: f64 = 30.0;
 
-/// An event score at or above this counts as a detection.
+/// An event score above this counts as a detection, as in the engine: shouting and
+/// screaming are held at exactly 0.5 while their hold time runs, which is not yet an event.
 pub const EVENT_ON: f32 = 0.5;
 
 /// Emotions acted as calm.
@@ -398,8 +399,8 @@ impl EventCounts {
     }
 }
 
-/// Detections: per speaker, every time an event score rises to [`EVENT_ON`] or above after a
-/// frame below it (or as the speaker's first frame) counts as one detection.
+/// Detections: per speaker, every time an event score rises above [`EVENT_ON`] after a frame
+/// at or below it (or as the speaker's first frame) counts as one detection.
 pub fn count_event_onsets<'a, I>(frames: I) -> EventCounts
 where
     I: IntoIterator<Item = (u32, &'a EventScores)>,
@@ -407,11 +408,7 @@ where
     let mut on: BTreeMap<u32, [bool; 3]> = BTreeMap::new();
     let mut counts = EventCounts::default();
     for (speaker, ev) in frames {
-        let now = [
-            ev.cry >= EVENT_ON,
-            ev.shout >= EVENT_ON,
-            ev.scream >= EVENT_ON,
-        ];
+        let now = [ev.cry > EVENT_ON, ev.shout > EVENT_ON, ev.scream > EVENT_ON];
         let before = on.insert(speaker, now).unwrap_or([false; 3]);
         counts.cry += usize::from(now[0] && !before[0]);
         counts.shout += usize::from(now[1] && !before[1]);
